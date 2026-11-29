@@ -191,7 +191,7 @@ def _sharp(u):
 class Tray:
     def __init__(self, sup):
         self.sup, self.hwnd, self.ready = sup, None, threading.Event()
-        self.osd = self.taskbar_created = None
+        self.osd = self.taskbar_created = self._osd_error = None
         self.thread = threading.Thread(target=self._guarded, daemon=True)
         sup.listeners.append(self._changed_elsewhere)
 
@@ -251,6 +251,13 @@ class Tray:
         while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             u.TranslateMessage(ctypes.byref(msg))
             u.DispatchMessageW(ctypes.byref(msg))
+        if self.font:
+            self.g.DeleteObject(self.font)
+            self.font = None
+        for hicon in self.icons.values():
+            if hicon:
+                u.DestroyIcon(hicon)
+        self.icons.clear()
         # the classes point to this object's window procedure: an icon made later in the same
         # process must register its own, not call this one once it is gone
         for name in ("roomfix-tray", "roomfix-osd"):
@@ -268,7 +275,12 @@ class Tray:
                 self._act(self.sup.set_mute if steps is None
                           else lambda: self.sup.set_volume(delta=steps * self.sup.status()["step_db"]))
             elif msg == WM_OSD:
-                self._act(lambda: None)
+                err, self._osd_error = self._osd_error, None
+                if err:
+                    self._refresh()
+                    self._show(err, None)
+                else:
+                    self._act(lambda: None)
             elif msg == WM_TIMER and wparam == 1:
                 self._refresh()
             elif msg == WM_TIMER and wparam == 2:
@@ -349,11 +361,15 @@ class Tray:
             self._show(f"Muted ({text})" if status["mute"] else text, 0.0 if status["mute"] else level)
 
     def _use(self, cid):
-        try:
-            self._act(lambda: self.sup.use_correction(cid))
-        except (OSError, ValueError) as exc:
-            log.warning("could not switch to the saved correction %s: %s", cid, exc)
-            self._show("Could not switch the correction", None)
+        def work():
+            try:
+                self.sup.use_correction(cid)
+            except (OSError, ValueError) as exc:
+                log.warning("could not switch to the saved correction %s: %s", cid, exc)
+                self._osd_error = "Could not switch the correction"
+            if self.hwnd:
+                self.u.PostMessageW(self.hwnd, WM_OSD, 0, 0)
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- menu ------------------------------------------------------------------
     def _menu(self):

@@ -242,8 +242,8 @@ const fmtHz = (f) => (f >= 1000 ? +(f / 1000).toPrecision(3) + " kHz" : Math.rou
 function chart(title, freq, series, range) {
   const W = 900, H = 320, L = 38, R = 10, T = 8, B = 24;
   const vals = series.flatMap((s) => s.data.filter((v, i) => v != null && freq[i] >= 30 && freq[i] <= 16000));
-  const top = Math.min(Math.ceil((Math.max(...vals) + 2) / 5) * 5, 40);
-  const bottom = Math.max(Math.floor((Math.min(...vals) - 2) / 5) * 5, top - 50);
+  const top = vals.length ? Math.min(Math.ceil((Math.max(...vals) + 2) / 5) * 5, 40) : 10;
+  const bottom = vals.length ? Math.max(Math.floor((Math.min(...vals) - 2) / 5) * 5, top - 50) : -40;
   const x = (f) => L + (Math.log(f / 20) / Math.log(1000)) * (W - L - R);
   const y = (v) => T + ((top - v) / (top - bottom)) * (H - T - B);
   const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });

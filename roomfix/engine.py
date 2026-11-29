@@ -1,8 +1,10 @@
 """Apply a design: write the config for CamillaDSP or Equalizer APO and run it."""
+import hashlib
 import io
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -14,6 +16,7 @@ import yaml
 from . import config, dsp
 
 CAMILLA_URL = "https://github.com/HEnquist/camilladsp/releases/download/v4.1.3/camilladsp-windows-amd64.zip"
+CAMILLA_SHA256 = "cfd8d7ae8318d9a8cd3b64850fe3114ea348e766eb14d241fae7d54ffa0c65f9"
 APO_CHANNELS = ["L", "R", "C", "SUB", "RL", "RR", "SL", "SR"]
 WINDOWS = sys.platform == "win32"
 TARGET_LEVEL = 1024  # playback buffer level (samples) every engine is held at
@@ -227,8 +230,8 @@ def eqapo_config(design):
             raise RuntimeError("Equalizer APO cannot be used for active crossovers.")
         way = spk["ways"][0]
         ch = lambda i: APO_CHANNELS[i] if i < len(APO_CHANNELS) else str(i + 1)
-        if way["channel"] != spk["input"]:
-            lines.append(f"Copy: {ch(way['channel'])}={ch(spk['input'])}")
+        if way["channel"] != spk["input"] or way.get("invert"):
+            lines.append(f"Copy: {ch(way['channel'])}={'-1*' if way.get('invert') else ''}{ch(spk['input'])}")
         lines.append(f"Channel: {ch(way['channel'])}")
         lines.append(f"Preamp: {spk['gain'] + way['gain']:.1f} dB")
         if way["delay"]:
@@ -280,7 +283,17 @@ def _download():
     if not _exe().exists():
         with urllib.request.urlopen(CAMILLA_URL, timeout=60) as resp:
             archive = zipfile.ZipFile(io.BytesIO(resp.read()))
-        _exe().write_bytes(archive.read("camilladsp.exe"))
+        data = archive.read("camilladsp.exe")
+        if hashlib.sha256(data).hexdigest() != CAMILLA_SHA256:
+            raise RuntimeError("Downloaded camilladsp.exe failed SHA-256 verification.")
+        exe = _exe()
+        tmp = exe.with_name(f"{exe.name}.{os.getpid()}.{threading.get_ident()}.new")
+        try:
+            tmp.write_bytes(data)
+            config.replace_file(tmp, exe)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _own_processes(access=0x1000, program=None):
@@ -519,11 +532,19 @@ def _request(port, command):
             while stream.readline().strip():  # skip the handshake reply
                 pass
             payload, mask = json.dumps(command).encode(), os.urandom(4)
-            sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask
-                         + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
+            n = len(payload)
+            if n < 126:
+                head = bytes([0x81, 0x80 | n])
+            elif n < 65536:
+                head = struct.pack(">BBH", 0x81, 0x80 | 126, n)
+            else:
+                head = struct.pack(">BBQ", 0x81, 0x80 | 127, n)
+            sock.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
             size = stream.read(2)[1] & 0x7F
             if size == 126:
                 size = struct.unpack(">H", stream.read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", stream.read(8))[0]
             reply = next(iter(json.loads(stream.read(size)).values()))
             try:  # say goodbye, or every request leaves a "lost connection" warning in the
                 sock.sendall(bytes([0x88, 0x80]) + mask)  # engine's log. The answer is in
@@ -531,7 +552,7 @@ def _request(port, command):
             except OSError:
                 pass
             return reply if isinstance(reply, dict) else None
-    except (OSError, ValueError, IndexError, AttributeError, StopIteration):
+    except (OSError, ValueError, IndexError, AttributeError, StopIteration, struct.error):
         return None
 
 
@@ -637,7 +658,7 @@ def switch_to_files(cfg):
         return f"Demo: CamillaDSP config written to {_yaml()}"
     from . import supervisor
     if cfg["autostart"]:
-        _startup_file().write_text(_startup_text(), encoding="utf-8")
+        _startup_file().write_text(_startup_text(), encoding="utf-16")
     elif _startup_file().exists():
         _startup_file().unlink()
     status = supervisor.reload()
@@ -669,7 +690,8 @@ class paused:
         if not WINDOWS:
             return self
         if self.cfg["backend"] == "camilladsp":
-            if camilla_running():
+            from . import supervisor
+            if camilla_running() or supervisor.request("/api/status") is not None:
                 camilla_stop()
                 self.resume = correction_start
         else:

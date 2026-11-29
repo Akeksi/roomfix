@@ -431,31 +431,37 @@ def test_tray_icon_tells_the_state(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != "nt", reason="the notification area is a Windows thing")
 def test_tray_icon_appears_and_goes_away(tmp_path, monkeypatch):
+    import ctypes
     from roomfix import tray
     world, sup = setup(tmp_path, monkeypatch)
     sup.set_keys(False)  # leave the volume keys of this computer alone
+    has_tray = bool(ctypes.WinDLL("user32").FindWindowW("Shell_TrayWnd", None))
     icon = tray.Tray(sup)
     icon.start()
-    assert icon.ready.wait(10) and icon.hwnd and icon.shown == tray.summary(sup.status())
-    assert all(icon.icons.values())  # Windows could load the generated icon
-    icon._show("-20.0 dB", 0.66)  # the volume display can be drawn
-    time.sleep(0.3)
-    sup.set_volume(value=-24)
-    sup.notify()  # as after a change from the phone: shown like a volume key
-    for _ in range(50):
-        if icon.osd_text == "-24.0 dB":
-            break
-        time.sleep(0.05)
-    assert icon.osd_text == "-24.0 dB" and icon.osd_bar == pytest.approx(0.6)
-    world.run(sup, 2)
-    shown = {}
-    icon.u.AppendMenuW = lambda menu, flags, ident, text: shown.update({text: ident}) or 1
-    icon.u.TrackPopupMenu = lambda *args: shown["Mute"]  # the user picks "Mute"
-    icon._menu()
-    assert sup.status()["mute"] is True
-    assert "Correction on" in shown and "Stop correction and close" in shown and "Volume" in shown
-    assert any("LG TV (HDMI): running" in text for text in shown if text)
-    icon.close()
+    try:
+        assert icon.ready.wait(10) and icon.hwnd
+        if has_tray:
+            assert icon.shown == tray.summary(sup.status())
+        assert all(icon.icons.values())  # Windows could load the generated icon
+        icon._show("-20.0 dB", 0.66)  # the volume display can be drawn
+        time.sleep(0.3)
+        sup.set_volume(value=-24)
+        sup.notify()  # as after a change from the phone: shown like a volume key
+        for _ in range(50):
+            if icon.osd_text == "-24.0 dB":
+                break
+            time.sleep(0.05)
+        assert icon.osd_text == "-24.0 dB" and icon.osd_bar == pytest.approx(0.6)
+        world.run(sup, 2)
+        shown = {}
+        icon.u.AppendMenuW = lambda menu, flags, ident, text: shown.update({text: ident}) or 1
+        icon.u.TrackPopupMenu = lambda *args: shown["Mute"]  # the user picks "Mute"
+        icon._menu()
+        assert sup.status()["mute"] is True
+        assert "Correction on" in shown and "Stop correction and close" in shown and "Volume" in shown
+        assert any("LG TV (HDMI): running" in text for text in shown if text)
+    finally:
+        icon.close()
     assert not icon.thread.is_alive() and not sup.listeners
 
 
@@ -929,6 +935,10 @@ def test_tray_menu_switches_the_saved_correction(tmp_path, monkeypatch):
         icon.u.TrackPopupMenu = lambda *args: shown["Earlier correction"][0]  # the user picks the preset
         icon._menu()
         assert "Unnamed (in use)" in shown and shown["Unnamed (in use)"][1] & tray.MF_CHECKED
+        for _ in range(50):
+            if sup.status()["correction"] == earlier and icon.osd_text == "Correction: Earlier correction":
+                break
+            time.sleep(0.05)
         assert sup.status()["correction"] == earlier and icon.osd_text == "Correction: Earlier correction"
         corrections.rename(earlier, "")  # no presets left: no menu for them
         shown.clear()
@@ -1032,3 +1042,101 @@ def test_real_engine_takes_up_a_new_configuration_without_stopping(tmp_path, mon
         assert sup.engines[0].proc is None
     finally:
         sup.stop()
+
+
+def test_supervisor_api_rejects_oversized_and_negative_body(tmp_path, monkeypatch):
+    world, sup = setup(tmp_path, monkeypatch)
+    server = supervisor._Server(("127.0.0.1", 0), supervisor._handler(sup))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/volume", body=b"{}", headers={
+            "Host": f"127.0.0.1:{port}", "Content-Type": "application/json",
+            "Content-Length": str(supervisor.MAX_BODY + 1)})
+        assert conn.getresponse().status == 413
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/volume", body=b"", headers={
+            "Host": f"127.0.0.1:{port}", "Content-Type": "application/json",
+            "Content-Length": "-5"})
+        assert conn.getresponse().status == 400
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_websocket_request_handles_extended_payload_lengths():
+    import socket
+    import struct
+    received = []
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def peer():
+        conn, _ = srv.accept()
+        with conn:
+            stream = conn.makefile("rb")
+            while stream.readline().strip():
+                pass
+            conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            hdr = stream.read(2)
+            size = hdr[1] & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", stream.read(2))[0]
+            mask = stream.read(4)
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(stream.read(size)))
+            received.append(json.loads(data))
+            reply = json.dumps({"Echo": {"result": "Ok", "value": "x" * 200}}).encode()
+            conn.sendall(bytes([0x81, 126]) + struct.pack(">H", len(reply)) + reply)
+
+    t = threading.Thread(target=peer, daemon=True)
+    t.start()
+    try:
+        big = {"LongCommand": "a" * 200}
+        res = engine._request(port, big)
+        assert res == {"result": "Ok", "value": "x" * 200}
+        assert received == [big]
+    finally:
+        t.join(2)
+        srv.close()
+
+
+def test_camilladsp_download_verifies_sha256(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("camilladsp.exe", b"tampered-binary")
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", lambda *a, **kw: FakeResp(buf.getvalue()))
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        engine._download()
+    assert not engine._exe().exists()
+    assert not list(tmp_path.glob("*.new"))
+
+
+def test_paused_stops_waiting_supervisor(tmp_path, monkeypatch):
+    import copy
+    from roomfix import config
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    monkeypatch.setattr(engine, "WINDOWS", True)
+    monkeypatch.setattr(engine, "camilla_running", lambda: False)
+    monkeypatch.setattr(supervisor, "request", lambda path, *a, **kw: {"engines": []})
+    events = []
+    monkeypatch.setattr(engine, "camilla_stop", lambda: events.append("stop"))
+    monkeypatch.setattr(engine, "correction_start", lambda: events.append("start"))
+    cfg = copy.deepcopy(config.DEFAULT)
+    with engine.paused(cfg):
+        assert events == ["stop"]
+    assert events == ["stop", "start"]

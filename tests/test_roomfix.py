@@ -833,3 +833,93 @@ def test_page_keeps_applied_corrections_and_follows_a_switch(two_way, tmp_path, 
     app.use_correction(balanced)
     assert "another setup" in app.state()["correction_note"]
     assert app.cfg["target"]["bass_boost"] == 6.0  # (the settings were not taken)
+
+
+def test_eqapo_exports_polarity_inversion():
+    d = {
+        "speakers": [
+            {"name": "Left", "input": 0, "gain": -1.0, "eq": [],
+             "ways": [{"channel": 0, "gain": 0.0, "delay": 0, "invert": False}]},
+            {"name": "Right", "input": 1, "gain": -1.0, "eq": [],
+             "ways": [{"channel": 1, "gain": 0.0, "delay": 4, "invert": True}]},
+        ]
+    }
+    text = engine.eqapo_config(d)
+    assert "Copy: R=-1*R" in text
+    assert "Copy: L=" not in text
+
+
+def test_validation_rejects_negative_channels_and_duplicate_crossovers():
+    cfg = config.demo()
+    cfg["speakers"][0]["channels"][0] = -1
+    assert any("negative" in e.lower() or "channel" in e.lower() for e in config.validate(cfg))
+    cfg = config.demo()
+    cfg["ways"].append({"name": "Super", "min_freq": 3000})
+    for spk in cfg["speakers"]:
+        spk["channels"].append(spk["channels"][-1] + 2)
+    cfg["crossover"]["freqs"] = [3000, 3000]
+    assert any("ascending" in e.lower() for e in config.validate(cfg))
+
+
+def test_dsp_linkwitz_riley_returns_distinct_dicts():
+    for slope in ("LR2", "LR4", "LR8"):
+        flts = dsp.linkwitz_riley("Highpass", 1000, slope)
+        assert len({id(f) for f in flts}) == len(flts)
+
+
+def test_design_to_json_sanitizes_inf_and_nan():
+    out = design.to_json({"a": np.array([1.234, np.nan, np.inf, -np.inf])})
+    assert out == {"a": [1.23, None, None, None]}
+
+
+def test_measurer_high_min_freq_and_zero_noise():
+    cfg = config.demo()
+    cfg["ways"][1]["min_freq"] = 8000
+    cfg["crossover"]["freqs"] = [9000]
+    m = measure.Measurer(cfg, sim.SimAudio(cfg))
+    assert len(m.probe) > 0
+    sweep = dsp.log_sweep(cfg["sample_rate"], 100, 1000, 0.5)
+    rec = np.zeros(len(sweep) + cfg["sample_rate"])
+    ir, s0, snr, noise = m._peak_ir(rec, sweep, 0)
+    assert np.isfinite(snr)
+
+
+def test_server_hardening_headers_and_bad_json(tmp_path, monkeypatch):
+    import http.client
+    from roomfix import server
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    app = server.App(demo=True)
+    srv = server.serve(app, 0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/state", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert resp.getheader("Content-Security-Policy") == "frame-ancestors 'none'"
+        resp.read()
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/config", body=b"{not-json",
+                     headers={"Host": f"127.0.0.1:{port}", "X-Roomfix": "1"})
+        assert conn.getresponse().status == 400
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/config", body=b'{"target": "bad"}',
+                     headers={"Host": f"127.0.0.1:{port}", "X-Roomfix": "1"})
+        assert conn.getresponse().status == 400
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/config", body=b"{}",
+                     headers={"Host": f"127.0.0.1:{port}", "X-Roomfix": "1",
+                              "Content-Length": str(server.MAX_BODY + 1)})
+        assert conn.getresponse().status == 413
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

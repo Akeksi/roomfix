@@ -48,7 +48,7 @@ class Audio:
         self.in_ch = cfg["input_channel"]
         if self.in_ch >= self.inp["channels"]:
             raise RuntimeError("The selected microphone input channel does not exist.")
-        self._last_play = -1e9
+        self._last_play = {}
 
     @staticmethod
     def _find(devs, name, what):
@@ -67,8 +67,11 @@ class Audio:
             twin = name.replace("Output", "Input", 1)  # VB-CABLE: "CABLE Output" records "CABLE Input"
             if twin == name or twin not in [d["name"] for d in self.outputs]:
                 sd = _sd()
-                api = next(a for a in sd.query_hostapis() if "WASAPI" in a["name"])
-                twin = sd.query_devices(api["default_output_device"])["name"]
+                api = next((a for a in sd.query_hostapis() if "WASAPI" in a["name"]), None)
+                idx = api["default_output_device"] if api is not None else sd.default.device[1]
+                if idx is None or idx < 0:
+                    raise RuntimeError("No default output device found.")
+                twin = sd.query_devices(idx)["name"]
             name = twin
         used = {self.cfg["output_device"], (self.cfg.get("sub") or {}).get("device")}
         if name in used:
@@ -110,10 +113,10 @@ class Audio:
         try:
             # A DAC or HDMI link that was idle, or was just released by the playback
             # engine, can swallow the first half second. Wake it with silence first.
-            if time.monotonic() - self._last_play > 5:
+            if time.monotonic() - self._last_play.get(dev["name"], -1e9) > 5:
                 self._playrec(np.zeros((int(0.6 * self.fs), out.shape[1])), 0.0, dev)
             rec = self._playrec(out, extra, dev)
-            self._last_play = time.monotonic()
+            self._last_play[dev["name"]] = time.monotonic()
             return rec
         finally:
             if com:

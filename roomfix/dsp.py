@@ -63,11 +63,11 @@ def butterworth4(kind, freq):
 def linkwitz_riley(kind, freq, slope):
     """Linkwitz-Riley filter. kind: Highpass/Lowpass, slope: LR2, LR4 or LR8."""
     if slope == "LR2":
-        return [{"type": kind + "FO", "freq": freq}] * 2
+        return [{"type": kind + "FO", "freq": freq} for _ in range(2)]
     if slope == "LR4":
-        return [{"type": kind, "freq": freq, "q": 0.7071068}] * 2
+        return [{"type": kind, "freq": freq, "q": 0.7071068} for _ in range(2)]
     if slope == "LR8":
-        return butterworth4(kind, freq) * 2
+        return butterworth4(kind, freq) + butterworth4(kind, freq)
     raise ValueError(f"unknown crossover slope {slope}")
 
 

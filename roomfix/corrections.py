@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -38,11 +39,13 @@ def _measurements():
     return _root() / "measurements"
 
 
+def _tmp(path):
+    return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.new")
+
+
 def _write(path, text):
     """Replace a file in one step: a reader sees the old or the new one, never half."""
-    tmp = path.with_name(path.name + ".new")
-    tmp.write_text(text, encoding="utf-8")
-    config.replace_file(tmp, path)
+    config.write_text(path, text)
 
 
 def live_files(folder=None, backend=None):
@@ -168,9 +171,13 @@ def _keep_measurement(path):
     target = _measurements() / f"{mid}.npz"
     if not target.exists():
         _measurements().mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".new")
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+        tmp = _tmp(target)
+        try:
+            tmp.write_bytes(data)
+            config.replace_file(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return mid
 
 
@@ -208,7 +215,7 @@ def record(files, settings=None, layout=None, measurement=None, summary="", name
     meta = {"name": _clean(name), "created": created, "summary": summary, "backend": backend_of(files),
             "settings": settings, "layout": layout, "measurement": _keep_measurement(measurement)}
     (tmp / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    os.replace(tmp, folder)
+    config.replace_file(tmp, folder)
     _set_active(cid)
     _prune()
     return cid
@@ -235,7 +242,7 @@ def delete(cid):
     if cid == active():
         raise ValueError("this correction is in use: use another one first")
     trash = _root() / (cid + ".old")
-    os.replace(_root() / cid, trash)
+    config.replace_file(_root() / cid, trash)
     shutil.rmtree(trash, ignore_errors=True)
     _prune()
 
@@ -253,9 +260,13 @@ def use(cid, backend=None, folder=None):
     if not files:
         raise ValueError("this saved correction has no engine files")
     for path in files:
-        tmp = folder / (path.name + ".new")
-        shutil.copyfile(path, tmp)
-        config.replace_file(tmp, folder / path.name)
+        tmp = _tmp(folder / path.name)
+        try:
+            shutil.copyfile(path, tmp)
+            config.replace_file(tmp, folder / path.name)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     keep = {p.name for p in files}
     for path in live_files(folder, kind):
         if path.name not in keep:

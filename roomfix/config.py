@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -81,6 +82,18 @@ def replace_file(src, dst):
             time.sleep(0.05)
 
 
+def write_text(path, text):
+    """Write a text file atomically via a unique sibling temp file."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.new")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        replace_file(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def load():
     cfg = copy.deepcopy(DEFAULT)
     path = data_dir() / "settings.json"
@@ -120,7 +133,7 @@ def adjust_errors(adjust):
 
 
 def save(cfg):
-    (data_dir() / "settings.json").write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    write_text(data_dir() / "settings.json", json.dumps(cfg, indent=1))
 
 
 def default_channels(n_speakers, n_ways):
@@ -201,9 +214,13 @@ def validate(cfg, n_out=None, n_sub=None):
     for spk in cfg["speakers"]:
         if len(spk["channels"]) != n:
             errors.append(f"{spk['name']}: needs exactly {n} DAC channel(s).")
+        if any(ch < 0 for ch in spk["channels"]):
+            errors.append(f"{spk['name']}: DAC channels must be non-negative.")
         used += spk["channels"]
     s = sub(cfg)
     if s:
+        if s["channel"] < 0:
+            errors.append("Subwoofer channel must be non-negative.")
         if sub_device(cfg) is None:
             used.append(s["channel"])
         elif n_sub is not None and s["channel"] >= n_sub:
@@ -235,7 +252,7 @@ def validate(cfg, n_out=None, n_sub=None):
     if len(xo["freqs"]) != n - 1:
         errors.append(f"A {n}-way speaker needs {n - 1} crossover frequencies.")
     else:
-        if list(xo["freqs"]) != sorted(xo["freqs"]) or any(f < 20 or f > 20000 for f in xo["freqs"]):
+        if any(a >= b for a, b in zip(xo["freqs"], xo["freqs"][1:])) or any(f < 20 or f > 20000 for f in xo["freqs"]):
             errors.append("Crossover frequencies must be ascending and between 20 and 20000 Hz.")
         for i, f in enumerate(xo["freqs"]):
             way = ways[i + 1]

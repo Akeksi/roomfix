@@ -263,8 +263,8 @@ def design(cfg, meas, cal=None, verify_irs=None):
         # usable range of the speaker: where the octave-smoothed level is within 6 dB of the midband
         wide = _smooth_db(f, power, 1.0)
         ok = np.where(wide > np.median(third[(GRID >= 200) & (GRID <= 5000)]) - 6)[0]
-        f_lo = tgt["f_min"] or GRID[ok[0]]
-        f_hi = tgt["f_max"] or GRID[ok[-1]]
+        f_lo = tgt["f_min"] or (GRID[ok[0]] if len(ok) else GRID[0])
+        f_hi = tgt["f_max"] or (GRID[ok[-1]] if len(ok) else GRID[-1])
         sel = (GRID >= max(2 * f_lo, 200)) & (GRID <= min(f_hi / 2, 6000))
         if not sel.any():
             sel = (GRID >= f_lo) & (GRID <= f_hi)
@@ -274,8 +274,10 @@ def design(cfg, meas, cal=None, verify_irs=None):
             first = total[0]
         else:
             band = (f > 200) & (f < 2000)
+            cross = np.zeros(len(f), complex)
+            cross[band] = first[band] * np.conj(total[0][band])
             lags = np.arange(-int(0.01 * fs), int(0.01 * fs) + 1)
-            corr = np.exp(2j * np.pi * np.outer(lags, f[band]) / fs) @ (first[band] * np.conj(total[0][band]))
+            corr = signal.hilbert(np.fft.irfft(cross, NFFT))[lags % NFFT]
             peak = corr[np.argmax(np.abs(corr))]
             agree = peak.real / max(abs(peak), 1e-30)  # +1: same polarity, -1: reversed
             if agree < -0.5:
@@ -378,7 +380,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             w["fine_m"] = _smooth_db(f, power_m, FINE)
             third, wide = _smooth_db(f, power, 1 / 3), _smooth_db(f, power, 1.0)
             ok = np.where(wide > np.median(third[(GRID >= 200) & (GRID <= 5000)]) - 6)[0]
-            w["f_lo"] = float(tgt["f_min"] or max(GRID[ok[0]], floor))
+            w["f_lo"] = float(tgt["f_min"] or max(GRID[ok[0]] if len(ok) else GRID[0], floor))
 
     curves, eq_peak = [], 0.0
     for spk, w in zip(speakers, work):
@@ -480,7 +482,7 @@ def to_json(obj):
     if isinstance(obj, (list, tuple)):
         return [to_json(v) for v in obj]
     if isinstance(obj, np.ndarray):
-        return [None if np.isnan(v) else round(float(v), 2) for v in obj]
+        return [None if not np.isfinite(v) else round(float(v), 2) for v in obj]
     if isinstance(obj, (np.floating, np.integer)):
         return obj.item()
     return obj

@@ -13,6 +13,7 @@ import numpy as np
 from . import audio, config, corrections, design, dsp, engine, measure, sim
 
 WEB = Path(__file__).parent / "web"
+MAX_BODY = 4 * 1024 * 1024
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 TARGETS = {(0.0, 0.0): "Flat", (-0.5, 0.0): "Slight downward tilt", (-0.8, 3.0): "Balanced", (-1.0, 6.0): "Warm"}
 
@@ -89,9 +90,9 @@ class App:
             return
         self.meas_id = corrections.measurement_id(path)
         try:
-            data = np.load(path)
-            meas = json.loads(str(data["meta"]))
-            meas["irs"] = {k: list(data[k]) for k in data.files if k != "meta"}
+            with np.load(path) as data:
+                meas = json.loads(str(data["meta"]))
+                meas["irs"] = {k: list(data[k]) for k in data.files if k != "meta"}
             if meas.get("layout") == self.layout():
                 self.meas = meas
                 self.redesign()
@@ -111,9 +112,11 @@ class App:
         self._follow()
         layout = self.layout()
         saved = [dict(e, editable=e["editable"] and e.pop("layout") == layout) for e in corrections.entries()]
+        with self.lock:
+            job = dict(self.job)
         return {
             "cfg": self.cfg, "demo": self.demo, "devices": self.devices(), "errors": self.errors(),
-            "job": self.job, "engine": engine.status(self.cfg), "design_version": self.design_version,
+            "job": job, "engine": engine.status(self.cfg), "design_version": self.design_version,
             "playback": engine.playback() if self.cfg["backend"] == "camilladsp" else None,
             "has_design": self.design is not None, "way_names": config.WAY_NAMES,
             "wiring_ok": len(self.cfg["ways"]) == 1 or self.cfg["wiring_confirmed"] == config.wiring_key(self.cfg),
@@ -220,9 +223,16 @@ class App:
             errs = config.adjust_errors(new.get("adjust", self.cfg["adjust"]))
             if errs:
                 raise RuntimeError(errs[0])
+            nested = ("target", "sub", "tv_app", "crossover", "adjust")
+            for key in nested:
+                if key in new and not isinstance(new[key], dict):
+                    raise ValueError(f"{key} must be an object.")
             for key in config.DEFAULT:
                 if key in new and key not in ("wiring_confirmed", "mic_cal_name", "correction"):
-                    self.cfg[key] = new[key]
+                    if key in nested:
+                        self.cfg[key] = {**copy.deepcopy(config.DEFAULT[key]), **new[key]}
+                    else:
+                        self.cfg[key] = new[key]
             self._save()
             self.redesign()
 
@@ -335,6 +345,8 @@ def make_handler(app):
             self.send_header("Content-Type", ctype + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(data)
 
@@ -354,8 +366,9 @@ def make_handler(app):
             if path == "/logo.png":  # the browser tab's icon
                 from . import logo
                 return self._send(200, logo.png(64), "image/png")
-            file = WEB / ("index.html" if path == "/" else path.lstrip("/"))
-            if file.suffix in TYPES and file.is_file() and file.parent == WEB:
+            web_root = WEB.resolve()
+            file = (web_root / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
+            if file.suffix in TYPES and file.is_file() and file.parent == web_root:
                 return self._send(200, file.read_bytes(), TYPES[file.suffix])
             self._send(404, {"error": "not found"})
 
@@ -364,8 +377,15 @@ def make_handler(app):
             # the custom header keeps other websites from triggering actions
             if not self._local() or self.headers.get("X-Roomfix") != "1":
                 return self._send(403, {"error": "forbidden"})
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError("invalid Content-Length")
+                if length > MAX_BODY:
+                    return self._send(413, {"error": "request too large"})
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("send a JSON object")
                 message = None
                 if self.path == "/api/config":
                     app.set_config(body)

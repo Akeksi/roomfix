@@ -82,8 +82,10 @@ class Measurer:
             self.n_out[d["device"]] = max(self.n_out.get(d["device"], 0), d["channel"] + 1)
         self.limit = 10 ** (max(d["max_db"] for d in self.drivers) / 20)
         self.ref = [d for d in self.drivers if d["si"] == 0][-1]  # top driver of first speaker
-        lo = max(2000.0, 2 * (cfg["ways"][-1].get("min_freq") or 0))
-        self.probe = dsp.log_sweep(self.fs, lo, min(4 * lo, 16000.0), 0.1)
+        hi_cap = self.fs * 0.45
+        lo = min(max(2000.0, 2 * (cfg["ways"][-1].get("min_freq") or 0)), hi_cap * 0.75)
+        hi = min(4 * lo, max(16000.0, lo * 1.25), hi_cap)
+        self.probe = dsp.log_sweep(self.fs, lo, hi, 0.1)
         self.ambient = None
 
     # ---- low level -------------------------------------------------------
@@ -108,7 +110,7 @@ class Measurer:
         """Raise the level in 6 dB steps until the mic hears the driver well."""
         if self.ambient is None:
             self.ambient = self._play(np.zeros((int(0.4 * self.fs), self.n_out[None])), extra=0.2)
-        noise = self._band_rms(self.ambient, band)
+        noise = max(self._band_rms(self.ambient, band), 1e-12)
         burst = dsp.log_sweep(self.fs, band[0], band[1], 1.0 if drv.get("sub") else 0.4)
         level = max(start_db, START_DB)
         while True:
@@ -126,8 +128,9 @@ class Measurer:
     def _band(self, drv):
         if drv.get("sub"):
             return drv["band"]
-        lo = max(drv["f1"] * 3, 100.0)
-        return [lo, min(max(8 * lo, 3000.0), 12000.0)]
+        hi_cap = self.fs * 0.45
+        lo = min(max(drv["f1"] * 3, 100.0), hi_cap * 0.75)
+        return [lo, min(max(8 * lo, 3000.0), max(12000.0, lo * 1.25), hi_cap)]
 
     def _silent(self, drv):
         return RuntimeError(f"No sound detected from {drv['name']} (DAC channel {drv['channel'] + 1}). "
@@ -136,11 +139,13 @@ class Measurer:
     # ---- steps -----------------------------------------------------------
     def identify(self):
         """Wiring check: a hiss that is safe for any driver (a rumble for the subwoofer)."""
-        lo = max(2000.0, 2 * max(w.get("min_freq") or 0 for w in self.cfg["ways"]))
+        hi_cap = self.fs * 0.45
+        lo = min(max(2000.0, 2 * max(w.get("min_freq") or 0 for w in self.cfg["ways"])), hi_cap * 0.75)
+        hi = min(3 * lo, max(16000.0, lo * 1.25), hi_cap)
         rng = np.random.default_rng(0)
         for i, drv in enumerate(self.drivers):
             self.progress(i / len(self.drivers), f"Now playing: {drv['name']}", drv["key"])
-            band = drv["band"] if drv.get("sub") else [lo, min(3 * lo, 16000.0)]
+            band = drv["band"] if drv.get("sub") else [lo, hi]
             sos = signal.butter(6, band, "bandpass", fs=self.fs, output="sos")
             noise = signal.sosfilt(sos, rng.standard_normal(int(1.2 * self.fs)))
             noise = dsp.fade(noise / np.max(np.abs(noise)), self.fs, 0.1, 0.1)
@@ -223,7 +228,7 @@ class Measurer:
             seen = signal.sosfiltfilt(sos, h)
         k = int(np.argmax(np.abs(seen[:len(rec) - start])))
         idle = np.roll(seen, -k)[n // 2:n - self.fs // 2]  # long after the arrival, well before it
-        snr = float(dsp.db(np.abs(seen[k]) / np.sqrt(np.mean(idle ** 2))))
+        snr = float(dsp.db(np.abs(seen[k]) / max(np.sqrt(np.mean(idle ** 2)), 1e-12)))
         s0 = k - int(PRE * self.fs)
         return self._taper(np.roll(h, -s0)), s0, snr, self._taper(np.roll(h, -s0 - n // 2))
 
@@ -319,7 +324,7 @@ class Measurer:
                 else:
                     ir, peak, noise = self._capture(sweep, [(drv["channel"], sig)], ref_amp)
                     # (a subwoofer's slow rise fills the time before its peak: no noise to read there)
-                    snr = 99.0 if drv.get("sub") else dsp.db(np.max(np.abs(ir)) / np.sqrt(np.mean(ir[:int(PRE * fs / 2)] ** 2)))
+                    snr = 99.0 if drv.get("sub") else dsp.db(np.max(np.abs(ir)) / max(np.sqrt(np.mean(ir[:int(PRE * fs / 2)] ** 2)), 1e-12))
                 ir /= amp
                 if peak > 0.95:
                     meas["warnings"].append(f"{drv['name']}: microphone clipped.")

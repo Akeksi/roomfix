@@ -52,6 +52,16 @@ NO_SIGNAL = "no sound from the TV: is it playing, with its optical output set to
 log = logging.getLogger("roomfix.engine")
 
 
+def _write_atomic(path, text):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.new")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        config.replace_file(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _plain(name):
     """A device name without the numbering Windows adds after a replug: "2 - TV", "(3- DAC)"."""
     return re.sub(r"\(\d+\s*[–-]\s*", "(", re.sub(r"^\d+\s*-\s*", "", name))
@@ -152,7 +162,8 @@ class Engine:
             self.next_try, self.retry = now + RETRY_MIN, RETRY_MIN  # start at once when it returns
             return
         log.info("starting the engine for %s", self.device or self.path.name)
-        volume, mute = self.sup.volume, self.sup.mute
+        with self.sup.lock:
+            volume, mute = self.sup.volume, self.sup.mute
         self.proc = self.sup.spawn(self.path, self.port, volume, mute)
         self.sent, self.started, self.status, self.detail = (volume, mute), now, "starting", ""
         self.answered, self.misses = now, 0  # (it has this long to open its API)
@@ -267,7 +278,8 @@ class Engine:
 
     def push(self):
         """Give the engine the volume in force, unless it already has it."""
-        want = (self.sup.volume, self.sup.mute)
+        with self.sup.lock:
+            want = (self.sup.volume, self.sup.mute)
         if self.proc is None or self.sent == want:
             return
         replies = [self.sup.ask(self.port, {"SetVolume": want[0]}), self.sup.ask(self.port, {"SetMute": want[1]})]
@@ -390,8 +402,8 @@ class Supervisor:
                     eng.stop()
                 self._build(files, tv_app)
                 if self.source not in self.groups:
-                    self.source = "pc"
                     with self.lock:
+                        self.source = "pc"
                         self._changed()
         return self.status()
 
@@ -406,10 +418,14 @@ class Supervisor:
             return self.reload()
 
     def _changed(self):
-        self._volume_file().write_text(json.dumps({"volume": self.volume, "mute": self.mute, "enabled": self.enabled,
-                                                   "keys": self.keys, "source": self.source}), encoding="utf-8")
-        for eng in self._all():
-            eng.push()
+        _write_atomic(self._volume_file(), json.dumps({"volume": self.volume, "mute": self.mute,
+                                                       "enabled": self.enabled, "keys": self.keys,
+                                                       "source": self.source}))
+
+    def _push_all(self):
+        with self.engine_lock:
+            for eng in self._all():
+                eng.push()
 
     def set_source(self, name):
         """Play from the PC ("pc") or from the TV's apps ("tv_app"). The engines of the other
@@ -424,6 +440,7 @@ class Supervisor:
                 log.info("source: %s", SOURCES[name])
             self.source = name
             self._changed()
+        self._push_all()
         return self.status()
 
     def set_enabled(self, on=None):
@@ -432,12 +449,14 @@ class Supervisor:
             self.enabled = (not self.enabled) if on is None else bool(on)
             log.info("switched %s", "on" if self.enabled else "off")
             self._changed()
+        self._push_all()
         return self.status()
 
     def set_keys(self, on=None):
         with self.lock:
             self.keys = (not self.keys) if on is None else bool(on)
             self._changed()
+        self._push_all()
         return self.status()
 
     def set_volume(self, value=None, delta=None, unmute=False):
@@ -446,12 +465,14 @@ class Supervisor:
             if unmute or (delta is not None and float(delta) > 0):
                 self.mute = False  # turning it up unmutes, like a volume key
             self._changed()
+        self._push_all()
         return self.status()
 
     def set_mute(self, mute=None):
         with self.lock:
             self.mute = (not self.mute) if mute is None else bool(mute)
             self._changed()
+        self._push_all()
         return self.status()
 
     def restart(self):
@@ -516,6 +537,7 @@ FILES = {"/": ("index.html", "text/html; charset=utf-8"),
          "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json")}
 _LOCAL = r"(?:127\.0\.0\.1|localhost)"
 _TAILSCALE = r"(?:[a-z0-9-]+\.)+ts\.net\.?"  # the name `tailscale serve` passes on: pc.tailnet.ts.net
+MAX_BODY = 64 * 1024
 
 
 def local_host(host):
@@ -606,7 +628,12 @@ def _handler(sup):
             if not allowed_host(host) or not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 return self._send(403, {"error": "forbidden: send application/json"})
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError("invalid Content-Length")
+                if length > MAX_BODY:
+                    return self._send(413, {"error": "request too large"})
+                body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("send a JSON object")
                 path = self.path.split("?")[0]
@@ -679,7 +706,7 @@ def run(sup, port=PORT):
     server = _bind(_handler(sup), port)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     me = {"port": server.server_address[1], "pid": os.getpid(), "started": time.time()}
-    _info_file().write_text(json.dumps(me), encoding="utf-8")
+    _write_atomic(_info_file(), json.dumps(me))
     log.info("looking after %d engine(s), source %s, API at http://127.0.0.1:%d", len(sup._all()),
              SOURCES[sup.source], me["port"])
     try:
@@ -768,7 +795,7 @@ def switch_on():
     try:
         saved = json.loads(Supervisor._volume_file().read_text(encoding="utf-8"))
         if saved.get("enabled") is False:
-            Supervisor._volume_file().write_text(json.dumps(dict(saved, enabled=True)), encoding="utf-8")
+            _write_atomic(Supervisor._volume_file(), json.dumps(dict(saved, enabled=True)))
     except (OSError, ValueError):
         pass
 

@@ -2,247 +2,239 @@
 
 # roomfix
 
-Fully automatic speaker and room correction for Windows. One button measures
-your speakers, computes the correction and applies it to everything you play.
+Fully automatic speaker and room correction for Windows. One button measures your speakers, computes the correction, and applies it to everything you play.
 
-- **Room correction** to a target curve you choose (not just flat), with the
-  measured, target and corrected curves on screen.
-- **Time alignment** of speakers, and of the drivers inside each speaker.
-- **Active 2-way and 3-way crossovers** on a multichannel DAC (e.g. Topping
-  DM7), with driver protection built in.
-- **Subwoofer** with bass management, level, delay and polarity set
-  automatically, even when it hangs on a **different output device** than the
-  speakers (say, speakers on the TV over HDMI and the subwoofer on a USB DAC).
-  The delay between the two devices is measured and compensated.
-- Needs only a DAC and a measurement microphone (calibration file supported).
+- **Room correction** to a target curve you choose (not just flat), with measured, target, and corrected curves on screen.
+- **Time alignment** of speakers and of individual drivers inside each active speaker.
+- **Active 2-way and 3-way crossovers** on a multichannel DAC (e.g. Topping DM7), with driver protection built in.
+- **Subwoofer integration** with automatic bass management, level, delay, and polarity — even when the subwoofer is on a **different output device** than the speakers (e.g. speakers on a TV over HDMI and subwoofer on a USB DAC).
+- **TV App mode**: play the TV's own apps (via optical S/PDIF) through the same corrected speakers and subwoofer — or add only the corrected subwoofer alongside the TV's built-in speakers.
+- **Always-on control**: Windows tray icon, keyboard volume keys with on-screen display, saved presets, and a mobile remote over Tailscale.
 
 ![roomfix result page: before, after and target curves](docs/screenshot.png)
 
+## Contents
+
+- [What you need](#what-you-need)
+- [Install](#install)
+- [Use](#use)
+- [Saved corrections and changes by hand](#saved-corrections-and-changes-by-hand)
+- [Subwoofer and a second output device](#subwoofer-and-a-second-output-device)
+- [TV App source](#tv-app-source-the-tvs-own-apps-through-the-same-speakers)
+- [Always on: tray icon, volume keys, and phone remote](#always-on-tray-icon-volume-keys-and-phone-remote)
+- [HTTP API and CLI](#http-api-and-cli)
+- [Active crossovers and driver safety](#active-crossovers-and-driver-safety)
+- [How it works](#how-it-works)
+- [Troubleshooting](#troubleshooting)
+- [Limits](#limits)
+- [Development](#development)
+
+## What you need
+
+- **Windows 10 or 11** (for live audio playback; `--demo` mode runs anywhere for testing).
+- **A DAC / audio output** (stereo DAC, HDMI TV, or multichannel DAC for active crossovers).
+- **A measurement microphone** (e.g. miniDSP UMIK-1; calibration files supported).
+- **[VB-CABLE](https://vb-audio.com/Cable/)** (free) if using the default CamillaDSP engine.
+- *Optional (from source):* Python 3.10+.
+
+No hardware at hand? Run `roomfix --demo` to try the entire workflow against simulated speakers and a simulated room.
+
 ## Install
 
-1. Download `roomfix-setup-<version>.exe` from [Releases](../../releases) and
-   run it. It installs roomfix for your Windows user (no administrator rights
-   needed) and puts it in the Start menu. Start **roomfix** from there: a page
-   opens in your browser. roomfix itself has no window; it closes by itself half
-   an hour after the page is closed, while the correction keeps running.
-   Uninstall from Windows Settings, Apps. Your settings, measurements and saved
-   corrections stay in `%APPDATA%\roomfix`.
-   (Without installing: `roomfix-<version>-portable.zip`, unpack and run
-   `roomfix.exe`. From source: `pip install .` then `roomfix`.)
-2. Pick a playback engine:
-   - **CamillaDSP** (default, required for active crossovers). roomfix
-     downloads and runs it for you. Install [VB-CABLE](https://vb-audio.com/Cable/)
-     and make "CABLE Input" the default Windows output; roomfix sends that
-     audio, corrected, to the DAC. Set the cable and the DAC to 48 kHz in
-     Windows sound settings.
-   - **Equalizer APO** (passive speakers only). Install it and enable it for
-     the DAC. No virtual cable needed.
+1. Download `roomfix-setup-<version>.exe` from [Releases](https://github.com/Akeksi/roomfix/releases) and run it.
+   - Installs for your Windows user (no administrator rights needed) and adds **roomfix** to the Start menu.
+   - Starting **roomfix** opens the page in your browser without a console window; it closes itself 30 minutes after the tab is closed while the correction keeps running.
+   - Uninstall anytime from **Windows Settings → Apps**; your settings, measurements, and saved corrections remain in `%APPDATA%\roomfix`.
+   - *(Portable option: unpack `roomfix-<version>-portable.zip` and run `roomfix.exe`. From source: `pip install .` then `roomfix`.)*
+2. Choose a playback engine:
 
-No hardware at hand? `roomfix --demo` runs everything against simulated speakers.
+| Feature | CamillaDSP *(default)* | Equalizer APO |
+|---|---|---|
+| Passive speakers (room EQ & alignment) | Yes | Yes |
+| Active 2-way / 3-way crossovers | Yes | No |
+| Subwoofer & bass management | Yes | No |
+| Second output device (e.g. TV + USB sub) | Yes | No |
+| TV App (S/PDIF) source | Yes | No |
+| Tray icon, volume keys & phone remote | Yes | No |
+| Separate install needed | Downloaded automatically | Install & enable manually |
+| Virtual audio cable needed | Yes ([VB-CABLE](https://vb-audio.com/Cable/)) | No |
+
+* **CamillaDSP setup:** Install [VB-CABLE](https://vb-audio.com/Cable/) and set **CABLE Input** as your default Windows playback device. In Windows Sound Settings, set **both** sides of VB-CABLE (`CABLE Input` and `CABLE Output`) and your DAC(s) to **48 kHz**. roomfix downloads and manages CamillaDSP automatically.
+* **Equalizer APO setup:** Install Equalizer APO and enable it for your DAC in its Configurator. No virtual cable is needed.
 
 ## Use
 
-1. **Setup**: choose DAC, microphone and calibration file, and say which DAC
-   channel drives which speaker (or driver).
-2. **Measure and correct**: place the microphone at the listening position
-   and press the button. roomfix sets the levels, measures every driver,
-   designs the correction, measures the result and switches it on.
-3. **Result**: adjust the target curve (tilt, bass boost, limits, or your own
-   curve) or the crossover; the correction updates instantly, without
-   measuring again. Press **Apply correction** to use it.
-4. **Saved corrections**: every applied correction is kept. Name the ones you
-   like and switch between them, also from the phone and the tray icon.
+1. **Setup:** Choose your DAC, measurement microphone, and optional calibration file, then assign DAC channels to each speaker (or driver).
+2. **Measure and correct:** Place the microphone at ear height in the listening position (pointing at the ceiling for a 90° calibration file) and press **Measure and correct**. roomfix finds safe levels, measures every driver, designs the correction, verifies the result, and switches it on.
+3. **Result:** Adjust the target curve (tilt, bass boost, boost/cut limits, frequency range, or custom points) or crossover frequency. The correction updates live without re-measuring. Press **Apply correction** to activate changes.
+4. **Saved corrections:** Every applied correction is saved automatically. Name your favorites as presets to switch between them from the web UI, tray icon, or phone.
 
-Using several microphone positions (Setup) makes the correction valid for a
-wider listening area.
+> [!TIP]
+> Setting **Microphone positions** to 3–5 in Setup prompts you to move the microphone around the seating area (30–50 cm apart), producing a correction that works across a whole sofa rather than a single point.
 
 ## Saved corrections and changes by hand
 
-- **Saved corrections** (section 4 of the page). Each correction you apply is
-  kept with what shaped it: target curve, crossover, changes by hand and the
-  measurement. Give one a name to keep it as a preset; of those without a name,
-  the last 20 are kept. **Use** switches back to one, and the page shows its
-  settings again, ready to change. Presets can also be switched from the phone
-  page and from the tray icon's menu. The correction that was applied before
-  roomfix kept a history is kept as the preset "Earlier correction".
-- **Changes by hand** (under the result). The level, delay and polarity of each
-  speaker, of each driver of an active speaker, and of the subwoofer, on top of
-  what was measured. Each changed value is marked and can be reset. The EQ is
-  not fitted to them, so it does not undo them, and the predicted response on
-  the charts includes them. Raising a level makes everything else that much
-  quieter, so that loud passages do not clip; making something earlier delays
-  the others instead. A new measurement starts without changes by hand; the
-  corrections saved before keep theirs. The TV App source keeps its own
-  settings, set by ear in Setup.
-- With CamillaDSP, **Apply** and switching between saved corrections take
-  effect without a pause: the running engines reload the new correction. Only
-  when the output devices change (say, a subwoofer added on its own device) do
-  they start anew. CamillaDSP checks every new correction first; one it refuses
-  never replaces the one that plays.
+- **Saved corrections (section 4):** Every applied correction is stored along with its target curve, crossover settings, manual adjustments, and underlying measurement.
+  - Give a correction a **name** to keep it permanently as a preset (switchable from the web page, tray menu, and phone remote).
+  - Of unnamed corrections, the **last 20** are kept as history.
+  - Pressing **Use** switches back to a saved correction and reloads its settings on screen for further editing.
+  - A correction applied before roomfix kept a history is preserved automatically as the preset **"Earlier correction"**.
+- **Changes by hand (under Result):** Fine-tune level (dB), delay (ms), and polarity on top of the measured values for each speaker, each active driver, or the subwoofer.
+  - Changed values are highlighted and can be reset individually or all at once.
+  - The EQ is not re-fitted to manual changes, so it will not undo them; the predicted curves update to reflect them.
+  - Raising a level attenuates everything else by the same amount so loud passages never clip; making a driver earlier delays the others instead.
+  - Starting a new measurement resets manual adjustments, while previously saved corrections retain theirs.
+- **Gapless switching:** With CamillaDSP, **Apply correction** and preset switching reload running engines without pausing playback (only changing output devices restarts engines). CamillaDSP validates every new configuration first — a rejected config never replaces what is currently playing.
 
 ## Subwoofer and a second output device
 
-Tick **Use a subwoofer** in Setup and say where it is connected: a free channel
-of the DAC, or another output device. Every speaker is then high-passed at the
-subwoofer crossover and the subwoofer plays the bass of all of them.
+Tick **Use a subwoofer** in Setup and select either a free channel on the main DAC or a **separate output device**. All speakers are high-passed at the subwoofer crossover (Linkwitz-Riley 24 dB/oct) and the subwoofer plays the summed bass.
 
-Two output devices never have the same latency (an HDMI TV is easily 70 ms
-slower than a USB DAC), so music played to both arrives out of step. roomfix
-runs one playback engine per device, plays a timing chirp to a speaker and a
-sweep to the subwoofer through the system audio path, exactly as music will
-travel, and delays the faster device by the difference. Afterwards it measures
-each speaker together with the subwoofer through the running engines.
+```mermaid
+flowchart LR
+  subgraph PC["PC source (dual output devices)"]
+    W["Windows Apps"] --> VB["VB-CABLE (48 kHz)"]
+    VB --> E1["CamillaDSP (Speakers)"]
+    VB --> E2["CamillaDSP (Subwoofer)"]
+    E1 --> SPK["DAC / TV HDMI (Speakers)"]
+    E2 --> SUB1["USB DAC (Subwoofer)"]
+  end
 
-- The subwoofer has its own "loudest allowed test signal", because its
-  amplifier is separate from the speakers'.
-- After measuring, leave the Windows volume of both output devices and the
-  volume controls of TV, amplifier and subwoofer where they are: they set the
-  balance between speakers and subwoofer. Listen louder or quieter with the
-  volume keys of the keyboard, which roomfix takes over (see below).
-- After the engines start (at login, when a device returns, or when Apply
-  changes the output devices), the devices need up to a minute to settle into
-  exact alignment.
-- Known limit: the latency of an output device can differ by a few
-  milliseconds from one engine start to the next. roomfix measures the result
-  through the running engines and warns if subwoofer and speakers do not add
-  up as predicted at the crossover.
+  subgraph TV["TV App source (TV optical PCM -> PC S/PDIF)"]
+    APP["TV Streaming / Antenna"] -. "Optical (PCM)" .-> SPDIF["PC S/PDIF In"]
+    SPDIF --> E3["CamillaDSP (TV App)"]
+    E3 --> OUT["Same Speakers + Sub\n(or Sub only w/ TV speakers)"]
+  end
+```
+
+Two output devices never share the same latency (an HDMI TV is often 70+ ms slower than a USB DAC). roomfix runs one playback engine per device, plays a timing chirp to a speaker and a sweep to the subwoofer through the system audio path — exactly as music travels — and delays the faster device by the difference, then measures each speaker together with the subwoofer through the running engines.
+
+- Set the subwoofer's own crossover knob to **LFE** or its highest setting.
+- The subwoofer has its own **Loudest allowed test signal** setting because it uses a separate amplifier.
+- **Leave hardware & Windows device volumes fixed after measuring:** they set the speaker-to-subwoofer balance. Control overall listening volume with your keyboard volume keys, the web slider, or the phone remote.
+- After engines start (login, device reconnect, or device change), allow up to a minute for buffers to settle into exact alignment.
+- *Known limit:* Device latency can vary by a few milliseconds across engine restarts. roomfix verifies the combined response through the running engines and warns if speakers and subwoofer do not sum as predicted at the crossover.
+
+Test signals play in Windows shared mode (raw), so device sample rate / bit depth settings do not block measurement. In noisy rooms, the subwoofer is only corrected down to the frequency where it stands clearly above the room's own rumble.
 
 ### TV App source: the TV's own apps, through the same speakers
 
-What a TV's own apps play (streaming, antenna) never passes through the PC. The
-TV can still send it out of its optical output: connect that to the S/PDIF
-input of a sound card on the PC, and roomfix plays it through the same
-correction. Say the speakers are active monitors on a USB DAC, with a
-subwoofer: in the TV App source they play the TV's sound exactly as they play
-the PC's, corrected, and lined up with the subwoofer as measured.
+What a TV's own apps play (streaming, broadcast) never passes through the PC. Connect the TV's optical output to an S/PDIF input on your PC and roomfix can play it through the same correction — for example, active monitors on a USB DAC lined up with a subwoofer exactly as measured:
 
-1. In Setup, under **TV App source**, choose the **TV's S/PDIF input** and the
-   speakers for this source (see below), and press **Apply correction**. The
-   source switch appears at the top of the page, in the tray icon's menu and on
-   the phone page.
-2. On the TV, set the digital (optical) audio output to **PCM**, not Dolby,
-   DTS or "auto"/bitstream.
-3. Choose the source **TV App**. roomfix stops the engines that play the PC's
-   sound and starts the same ones, fed from the S/PDIF input. Choose **PC** to
-   go back. The TV's picture does not wait for the sound: if the sound comes
-   late, see whether the TV can delay its picture (AV sync).
+1. In Setup, under **TV App source**, choose the **TV's S/PDIF input** and the speakers for this source (see below), then press **Apply correction**. A source switcher appears at the top of the web page, in the tray menu, and on the phone remote.
+2. On the TV, set Digital Audio Output to **PCM** (not Dolby, DTS, or Auto/Bitstream).
+3. Switch the source to **TV App**. roomfix stops the PC engines and runs the same engines fed from S/PDIF. Switch back to **PC** anytime. If sound lags behind the TV's picture, check the TV's AV sync setting.
 
-**When the speakers are the TV itself** (on HDMI), choose "The TV's own
-speakers" for this source: sending the TV's sound back to the TV would make it
-loop. The TV then plays its apps on its own speakers, and roomfix adds only the
-subwoofer, from left and right of the S/PDIF input, with the measured
-correction: the speaker EQ in the bass, the level and crossover filter, and the
-polarity. Not the measured delay, which lines it up with the PC's path to the
-TV. The TV's speakers play without waiting for roomfix, so the subwoofer can
-only be later than them: its engine runs with small buffers (256-sample chunks)
-to keep that small, and a rate adjuster follows the TV's clock. **The timing
-between the TV's speakers and the subwoofer is not measured then.** Set it by
-ear in Setup: an extra subwoofer delay (0 to 50 ms), the polarity (try both with
-a steady bass line; keep the fuller one) and a level for this source only. If
-the bass lags behind the TV's speakers, the TV's own AV sync setting may be able
-to delay its speakers. Changes apply with **Apply correction**.
+**When the speakers are the TV itself (over HDMI):** choose **"The TV's own speakers"** for this source (feeding the TV's sound back into the TV would loop). The TV plays its apps on its built-in speakers, and roomfix runs a single low-latency engine (256-sample chunks with async rate adjustment following the TV's clock) driving only the subwoofer from S/PDIF L+R with its measured EQ, level, crossover, and polarity (not the PC-path delay). Tune extra delay (`0–50 ms`), polarity, and level by ear in Setup and press **Apply correction**.
 
-Volume, mute and on/off are the same for both sources, and the chosen source is
-remembered across restarts. When nothing has arrived at the S/PDIF input for
-10 seconds, the tray icon turns red and the pages say "no sound from the TV":
-the TV is off or paused, or it sends Dolby instead of PCM. The S/PDIF input is
-followed when Windows renames it ("SPDIF In (2- USB Card)" to "SPDIF In (3- USB
-Card)"), like the output devices.
+Volume, mute, power, and the chosen source are shared and remembered across restarts. If no audio arrives on S/PDIF for 10 seconds, the tray icon turns red and the UI reports *"no sound from the TV"*. Renamed S/PDIF inputs (e.g. `SPDIF In (2- USB Card)` → `SPDIF In (3- USB Card)`) are tracked automatically.
 
-Test signals are played in Windows shared mode, so the bit depth and sample
-rate a device is set to do not matter for measuring. In a noisy room, the
-subwoofer is only corrected down to the frequency where it is louder than the
-room's own rumble.
+## Always on: tray icon, volume keys, and phone remote
 
-## Always on, and volume
+With CamillaDSP, a lightweight background supervisor (`roomfix --engine`) runs the correction. roomfix starts it on **Apply correction** and — when **Start correction with Windows** is checked — at login. The browser page does not need to stay open.
 
-With CamillaDSP, a small background process (`roomfix --engine`) looks after the
-correction. roomfix starts it when you press Apply and, with "Start correction
-with Windows", at login. The roomfix page does not need to be open.
+- **Automatic device recovery:** If an output device disappears (TV turned off, USB DAC unplugged), its engine pauses and automatically restarts within seconds of the device returning — even if Windows renames it (`1 - LG TV` → `2 - LG TV`). Unexpected engine exits retry with exponential backoff.
+- **Volume keys & OSD:** Because Windows volume on a virtual cable does not control exclusive-mode output, roomfix intercepts your keyboard's volume and mute keys (`2 dB` per press, `1 dB` with `Shift`) and shows an on-screen display. Volume is identical across all output devices, capped at `0 dB`, and persisted across restarts.
+- **Notification area tray icon:** Click the tray icon for mute, volume presets, saved corrections, source switching, **Open roomfix**, **Restart engines**, **Correction on/off**, releasing volume keys back to Windows, **Open log folder**, or **Stop correction and close**. Opening the web UI from the tray runs without a console window and exits automatically 30 minutes after the browser tab is closed.
 
-- If an output device disappears (a TV that is switched off, a DAC that is
-  unplugged), its engine stops. The background process waits for the device and
-  starts the engine again within a few seconds of its return, also when Windows
-  has renamed the device meanwhile ("1 - LG TV" to "2 - LG TV"). An engine that
-  fails for another reason is restarted too, with growing pauses.
-- **Volume keys.** The Windows volume of a virtual cable does nothing useful, so
-  while the correction is on, the volume and mute keys of the keyboard set
-  roomfix's own volume (2 dB a press, 1 dB with Shift) and show it on screen.
-  The volume is the same on all output devices, is remembered, and never goes
-  above 0 dB. The page has a slider and a mute button for the same volume.
-- **Icon in the notification area** (bottom right). Its colour shows the state:
-  on, muted, waiting for a device, or off. Click it for the menu: mute, volume,
-  saved corrections, open roomfix, restart the engines, switch the correction
-  off and on, give the volume keys back to Windows, open the log folder, or
-  close it all. With the TV App source set up, the menu also switches between
-  PC and TV App. "Open roomfix" opens the page in the browser without a window
-  of its own; roomfix closes by itself half an hour after the page is closed.
-- **Phone.** The background process also serves a page for the phone at
-  `http://127.0.0.1:8136/`: volume slider, ± buttons, mute, on/off, the source (if
-  TV App is set up), the saved corrections with a name, and the state of each
-  output device. To reach it from your phone, put the PC and the phone in the
-  same [Tailscale](https://tailscale.com) network and run, once, on the PC:
-  `tailscale serve --bg 8136`. Then open `https://<pc>.<tailnet>.ts.net` on the
-  phone and add it to the home screen. Changes made there show on the PC's screen
-  like a volume key. Only this computer's own names and Tailscale names (`*.ts.net`)
-  are answered, so other websites cannot reach it; "close it all" stays on the PC.
-- Hotkey scripts can use the same API (the port is in
-  `%APPDATA%\roomfix\engine.json`, normally 8136), with `Content-Type: application/json`:
-  `POST /api/volume {"value": -20}` (add `"unmute": true` to unmute too) or
-  `{"delta": -2}`, `POST /api/mute {"mute": true}` (or `{}` to toggle),
-  `POST /api/restart {}`, `POST /api/power {"on": false}`,
-  `POST /api/source {"name": "tv_app"}` (or `"pc"`),
-  `POST /api/correction {"id": "<id>"}` (the presets and their ids are in
-  `corrections` of `GET /api/status`), `GET /api/status`.
-  Absolute values are safe to send again when a request got no answer.
+| Tray icon colour | Meaning |
+|---|---|
+| **Green** | Correction is active and running |
+| **Amber** | Muted |
+| **Red** | Waiting for a disconnected device, or no S/PDIF signal in TV App mode |
+| **Grey** | Correction switched off (engines stopped) |
+
+- **Phone remote (via Tailscale):** The supervisor serves a mobile-friendly PWA at `http://127.0.0.1:8136/` with volume slider, `±` buttons, mute, on/off, source switch, named presets, and per-device engine status.
+  1. Put your PC and phone on the same [Tailscale](https://tailscale.com) tailnet.
+  2. Run once on the PC:
+     ```
+     tailscale serve --bg 8136
+     ```
+  3. Open `https://<pc>.<tailnet>.ts.net` on your phone and use **Add to Home Screen**.
+
+  > [!WARNING]
+  > Use **`tailscale serve`** (private to your tailnet), **never** `tailscale funnel` (public internet). The phone remote has no password authentication; it restricts `Host` headers to `localhost` / `127.0.0.1` / `*.ts.net` to block DNS rebinding, and keeps `Stop correction and close` restricted to the PC itself.
+
+## HTTP API and CLI
+
+### Supervisor HTTP API
+
+Hotkey scripts and automation tools can talk to the supervisor API on `127.0.0.1` (default port `8136`; the active port is written to `%APPDATA%\roomfix\engine.json`). All `POST` requests require `Content-Type: application/json`. Absolute values are idempotent and safe to retry.
+
+| Method & Endpoint | Request Body | Description |
+|---|---|---|
+| `GET /api/status` | — | Returns volume, mute, enabled, source, presets (`corrections`), and engine states. |
+| `POST /api/volume` | `{"value": -20}` or `{"delta": -2}` | Set absolute dB (`-60` to `0`) or relative step. Add `"unmute": true` to unmute. |
+| `POST /api/mute` | `{"mute": true}` or `{}` | Set mute (`true`/`false`), or omit/`"toggle"` to toggle. |
+| `POST /api/power` | `{"on": false}` or `{}` | Switch correction on/off (or toggle). |
+| `POST /api/source` | `{"name": "tv_app"}` | Switch source (`"pc"` or `"tv_app"`). |
+| `POST /api/correction` | `{"id": "<id>"}` | Switch to a saved correction (IDs are listed in `GET /api/status`). |
+| `POST /api/restart` | `{}` | Restart active engines. |
+| `POST /api/reload` | `{}` | Reload engine configs from disk without stopping if devices are unchanged. |
+| `POST /api/quit` | `{}` | Stop engines and exit supervisor (*localhost `Host` only*). |
+
+### CLI options
+
+| Flag / Env Var | Description |
+|---|---|
+| `roomfix` | Launch the local web UI (default port `8137`, or next free port) and open the browser. |
+| `--demo` | Run against simulated speakers and room in a temporary folder (no real audio hardware touched). |
+| `--port <N>` | Bind the web UI to a specific port on `127.0.0.1`. |
+| `--no-browser` | Start the web UI without automatically opening a browser tab. |
+| `--engine` | Run the background supervisor + tray icon + phone remote directly. |
+| `--version` | Print version and exit. |
+| `ROOMFIX_HOME` | Override the data directory (defaults to `%APPDATA%\roomfix` on Windows, `~/.roomfix` elsewhere). |
 
 ## Active crossovers and driver safety
 
-For each driver above the woofer you enter its **lowest safe crossover
-frequency** (from the data sheet). Then:
+For each driver above the woofer, enter its **lowest safe crossover frequency** from the driver's data sheet:
 
-- Every test signal for that driver passes a 24 dB/oct high-pass at that
-  frequency. A tweeter never receives a full-range sweep.
-- A crossover below that frequency is refused.
-- Before the first measurement, a wiring check plays a quiet hiss that is
-  harmless for any driver, one channel at a time, and asks you to confirm
-  that each came from the right driver.
-- Levels start very low and rise only until the microphone hears enough,
-  never above the limit set in Setup. A later measurement with the same setup
-  starts 12 dB below the levels the one before needed, and rises from there.
-- With CamillaDSP, audio reaches the DAC only through the crossover: if the
-  engine is not running, the speakers are silent.
+- Every test signal for that driver passes a 24 dB/oct high-pass at that frequency — a tweeter never receives a full-range sweep.
+- Crossovers below the driver's safe limit are rejected.
+- Before the first measurement, a wiring check plays a gentle, driver-safe hiss one channel at a time and asks you to confirm each channel matches the right driver.
+- Auto-leveling starts very quietly (`-54 dBFS`) and rises only until the microphone has sufficient SNR, never exceeding the configured ceiling. A later measurement with the same setup starts 12 dB below the previous run's levels and rises from there.
+- With CamillaDSP, audio reaches the DAC only through the crossover: if the engine stops, the speakers stay silent.
 
-Still: keep the amplifier volume low for the first run, and remember that no
-software can protect against a miswired amplifier. A capacitor in series with
-each tweeter is cheap insurance.
+> [!CAUTION]
+> Keep your amplifier volume low for the first run. No software can protect against a miswired amplifier; a protection capacitor in series with each tweeter is cheap insurance.
 
 ## How it works
 
 | Step | Method |
 |---|---|
-| Measure | Log sine sweep per driver. A short chirp from one reference driver precedes each sweep, giving exact relative timing without a loopback cable. |
-| Crossover | Linkwitz-Riley 12/24/48 dB/oct. Driver levels are matched; delay and polarity are chosen so the drivers sum in phase at the crossover. |
-| Speakers | Delay and level are set so all speakers arrive together and equally loud. A speaker wired in reverse is detected and fixed; when reflections make the measurement unclear about it (a microphone far off-centre), the speaker is left as connected and roomfix says so. |
-| Subwoofer | Linkwitz-Riley 24 dB/oct against all speakers. Level matched to the speakers; delay and polarity chosen so that it adds up with them at the crossover. |
-| Two devices | The latency of a CamillaDSP engine is its chunk plus its buffer level; all engines are held at the same level. The remaining difference between the devices is measured through the engines and removed with a delay. |
-| EQ | Up to 20 peaking filters per speaker. Peaks are cut precisely; only broad dips are filled; boost is limited; nothing is corrected outside the speaker's range. |
-| Apply | Written as a CamillaDSP or Equalizer APO configuration. Exported filters are tested against the built-in simulation to be identical. |
+| **Measure** | Log sine sweep per driver preceded by a short chirp from one reference driver, giving exact relative timing without a loopback cable. |
+| **Crossover** | Linkwitz-Riley 12 / 24 / 48 dB/oct. Driver levels are matched; delay and polarity are chosen so drivers sum in phase at the crossover. |
+| **Speakers** | Delay and level align all speakers to arrive together at equal loudness. Speakers wired in reverse polarity are detected and fixed; when reflections make polarity unclear (e.g. a microphone far off-centre), the speaker is left as connected and roomfix notes it. |
+| **Subwoofer** | Linkwitz-Riley 24 dB/oct against all speakers. Level-matched and phase/delay-aligned to sum cleanly across the crossover. |
+| **Two devices** | Every CamillaDSP engine is held at the same buffer level (`1024` samples); residual latency difference between devices is measured through the engines and compensated with a delay. |
+| **EQ** | Up to 20 peaking filters per speaker. Peaks are cut precisely; only broad dips are filled; boost is capped; nothing is corrected outside the speaker's usable range. |
+| **Apply** | Exported to CamillaDSP or Equalizer APO configs. Automated tests verify exported filters match the built-in DSP simulation. |
 
-Settings and measurements are stored in `%APPDATA%\roomfix`.
+Settings, measurements, saved corrections, and logs are stored in `%APPDATA%\roomfix`.
+
+## Troubleshooting
+
+- **CamillaDSP fails to start / sample rate error:** Open Windows Sound Settings and verify that **CABLE Input** (playback), **CABLE Output** (recording), your main DAC, and any second subwoofer device are all set to **48 kHz**.
+- **"No sound from the TV" in TV App mode:** Check that the TV's digital/optical audio output is set to **PCM** (not Dolby Digital, DTS, or Auto/Bitstream), and that the TV is playing audio.
+- **Weak bass or hollow crossover with a subwoofer:** Make sure the subwoofer's physical crossover dial is turned to **LFE / maximum**, and that you have not changed Windows device volumes or amplifier knobs since measuring.
+- **Where are the logs?** Open **Open log folder** from the tray icon, or go to `%APPDATA%\roomfix\`:
+  - `engine.log` — supervisor lifecycle, device reconnects, and API errors.
+  - `camilladsp*.log` / `tvapp.log` — CamillaDSP engine output.
+  - `page.log` — web UI output when launched from the tray icon.
 
 ## Limits
 
-- Stereo or multi-speaker setups with 1 to 3 ways each, plus one subwoofer.
-- Only the subwoofer can be on a second output device, and it needs the CamillaDSP engine.
+- Stereo or multi-speaker setups with 1 to 3 ways per speaker, plus one subwoofer.
+- Only the subwoofer can sit on a second output device (requires CamillaDSP).
 - 48 kHz processing, minimum-phase (IIR) correction.
 
 ## Development
 
-```
+```bash
 pip install -e .[dev]
 pytest
 ```
 
-The tests run the whole pipeline against a simulated room (`roomfix/sim.py`).
+The test suite runs the full pipeline against a simulated room ([`roomfix/sim.py`](roomfix/sim.py)). To also run the integration tests that execute the real CamillaDSP binary, set `CAMILLADSP=/path/to/camilladsp` (or put `camilladsp` on `PATH`).
+
 MIT license. CamillaDSP and Equalizer APO are separate projects under their own licenses.
