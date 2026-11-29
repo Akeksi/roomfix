@@ -1,12 +1,12 @@
 roomfix as a Windows program: install it, start it from the Start menu.
 
-**Download `roomfix-setup-0.2.2.exe`** and run it. It installs roomfix for your Windows user
+**Download `roomfix-setup-0.2.3.exe`** and run it. It installs roomfix for your Windows user
 (no administrator rights needed) with a Start menu entry. roomfix opens its page in your
 browser. Windows may warn that the installer is from an unknown publisher (it is not code
 signed): choose "More info", then "Run anyway". Without installing:
-`roomfix-0.2.2-portable.zip`, unpack it and run `roomfix.exe`.
+`roomfix-0.2.3-portable.zip`, unpack it and run `roomfix.exe`.
 
-**Updating from 0.2.1:** run the new installer. It stops roomfix, replaces it and starts the
+**Updating from 0.2.2:** run the new installer. It stops roomfix, replaces it and starts the
 correction again; your measurements and saved corrections stay as they are.
 
 You also need [VB-CABLE](https://vb-audio.com/Cable/) (for the CamillaDSP engine) and a
@@ -14,13 +14,20 @@ measurement microphone. See the README for the setup.
 
 ## New in this version
 
-- **No more short dropouts.** The background process restarted an engine as soon as it missed
-  a single answer from it, which can happen on a busy computer or when a security program
-  resets a local connection. Each restart cut the sound for a moment, every half hour to
-  three hours. Now an engine is restarted only when it has not answered for 10 seconds and
-  three questions in a row.
-- An engine whose control port is taken by another program gets a new port, instead of
-  being started again on the same port.
+- **Clean shutdown and tray reliability.** Stopping roomfix now waits until the background
+  supervisor has closed so no tray icon is left behind. Switching saved corrections from
+  the tray menu runs off the UI thread so the tray stays responsive, and Win32 GDI/icon
+  handles are freed on exit.
+- **Equalizer APO polarity inversion.** Reversed-polarity speakers and manual polarity
+  flips are now exported to Equalizer APO (`Copy: R=-1*R`), matching CamillaDSP.
+- **Stronger file, locking, and download safety.** Settings, volume state, and saved
+  corrections are written atomically with unique temporary files; supervisor volume pushes
+  no longer race with engine reloads; the downloaded CamillaDSP binary is verified against
+  its SHA-256 checksum; Windows autostart scripts handle non-ASCII user paths cleanly; and
+  loaded measurement files are closed immediately on Windows.
+- **Measurement, DSP, and API hardening.** Per-device idle wakeup silence for dual-device
+  setups, zero-noise and high-crossover safety guards, faster IFFT speaker polarity check,
+  and stricter JSON/header/size validation on the local HTTP APIs.
 
 ## What it does
 
