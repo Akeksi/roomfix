@@ -6,10 +6,10 @@ const el = (tag, attrs = {}, ...kids) => {
   e.append(...kids);
   return e;
 };
-let S, cfg, D, version = -1, saveTimer, dragging = false, volTimer, settingsVersion, savedKey;
+let S, cfg, D, version = -1, saveTimer, dragging = false, volTimer, settingsVersion, savedKey, acting = false;
 
 async function post(path, body = {}) {
-  const r = await fetch(path, { method: "POST", headers: { "X-Roomfix": "1" }, body: JSON.stringify(body) });
+  const r = await fetch(path, { method: "POST", headers: { "X-Roomfix": "1" }, body: JSON.stringify(body ?? {}) });
   const data = await r.json();
   if (!r.ok) throw new Error(data.error);
   if (data.state) update(data.state);
@@ -35,6 +35,8 @@ function renderSetup() {
   for (const id of ["backend", "positions", "max_level_db"]) $("#" + id).value = cfg[id];
   $("#input_channel").value = cfg.input_channel + 1;
   $("#autostart").checked = cfg.autostart;
+  $("#autostart-result").checked = cfg.autostart;
+  $("#autostart-result-wrap").hidden = cfg.backend !== "camilladsp";
   $("#n_ways").value = cfg.ways.length;
   $("#cal-name").textContent = S.cfg.mic_cal_name || "none (uncalibrated)";
   $("#capture-wrap").hidden = cfg.backend !== "camilladsp";
@@ -165,7 +167,8 @@ function bindSetup() {
     save(id === "output_device" || id === "backend");
   };
   $("#input_channel").onchange = (e) => { cfg.input_channel = Math.max(0, e.target.value - 1); save(); };
-  $("#autostart").onchange = (e) => { cfg.autostart = e.target.checked; save(); };
+  $("#autostart").onchange = (e) => { cfg.autostart = e.target.checked; $("#autostart-result").checked = cfg.autostart; save(); };
+  $("#autostart-result").onchange = (e) => { cfg.autostart = e.target.checked; $("#autostart").checked = cfg.autostart; save(); };
   $("#capture_device").onchange = (e) => {
     const [kind, ...name] = e.target.value.split(":");
     cfg.capture_loopback = kind === "loop"; cfg.capture_device = name.join(":"); save();
@@ -434,8 +437,8 @@ function renderSaved() {
         onkeydown: (e) => { if (e.key === "Enter") name.blur(); } });
       name.setAttribute("aria-label", "Name of the correction applied " + when(c.created));
       const use = c.active ? el("span", { className: "chip on", textContent: "In use" })
-        : el("button", { type: "button", textContent: "Use", disabled: S.job.running,
-          onclick: act("/api/correction/use", () => ({ id: c.id }), "#saved-msg") });
+        : el("button", { type: "button", textContent: "Use", disabled: S.job.running || acting,
+          onclick: act("/api/correction/use", () => ({ id: c.id }), "#saved-msg", "Switching correction…") });
       const del = el("button", { type: "button", textContent: "Delete", disabled: c.active,
         title: c.active ? "In use: use another one first" : "",
         onclick: () => confirm(`Delete the correction ${c.name ? `"${c.name}"` : "applied " + when(c.created)}? This cannot be undone.`)
@@ -451,23 +454,32 @@ function renderSaved() {
 function update(state) {
   S = state;
   const job = S.job, busy = job.running;
+  if (S.version) {
+    $("#version").textContent = "v" + S.version;
+    $("#about-version").textContent = "roomfix v" + S.version;
+  }
   $("#demo").hidden = !S.demo;
-  $("#engine").textContent = { on: "Correction on", off: "Correction off", demo: "No audio engine in demo" }[S.engine];
-  $("#engine").className = "chip" + (S.engine === "on" ? " on" : "");
+  const eng = $("#engine");
   const P = S.playback;  // the running engines: volume, and whether each has its device
+  const canTurnOn = !busy && !acting && !S.demo && S.errors.length === 0 && (
+    (P && !P.enabled) || (S.has_design && (S.engine === "off" || S.unapplied))
+  );
+  eng.textContent = { on: "Correction on", off: canTurnOn ? "Correction off · Apply" : "Correction off",
+    demo: "No audio engine in demo" }[S.engine];
+  eng.className = "chip" + (S.engine === "on" ? " on" : "");
   $("#playback").hidden = !P;
   if (P) {
     const down = P.engines.filter((e) => e.status === "waiting");
     const silent = P.engines.filter((e) => e.signal === false);
     if (!P.enabled) {
-      $("#engine").textContent = "Correction switched off (tray icon)";
-      $("#engine").className = "chip bad";
+      eng.textContent = canTurnOn ? "Correction off · Turn on" : "Correction switched off";
+      eng.className = "chip bad";
     } else if (down.length) {
-      $("#engine").textContent = "Waiting: " + down.map((e) => e.detail || e.device).join("; ");
-      $("#engine").className = "chip bad";
+      eng.textContent = "Waiting: " + down.map((e) => e.detail || e.device).join("; ");
+      eng.className = "chip bad";
     } else if (silent.length) {
-      $("#engine").textContent = "TV App: " + silent[0].detail;
-      $("#engine").className = "chip bad";
+      eng.textContent = "TV App: " + silent[0].detail;
+      eng.className = "chip bad";
     }
     const sources = Object.entries(P.sources || {}), pick = $("#source");
     pick.hidden = sources.length < 2;  // only when the TV App source is set up
@@ -481,13 +493,23 @@ function update(state) {
       $("#volume-db").textContent = P.volume.toFixed(1) + " dB";
     }
   }
+  if (S.unapplied && S.engine === "on" && (!P || P.enabled) && canTurnOn) {
+    eng.textContent = "Correction on · Apply changes";
+  }
+  eng.disabled = !canTurnOn;
+  eng.title = canTurnOn ? (P && !P.enabled && !S.unapplied ? "Click to turn correction on" : "Click to apply correction") : "";
+  const isOn = !S.demo && (S.engine === "on" || (P && P.enabled));
+  $("#engine-off").hidden = !isOn;
+  $("#engine-off").disabled = busy || acting;
   $("#errors").replaceChildren(...S.errors.map((e) => el("li", { textContent: e })));
   $("#setup-summary").textContent = S.errors.length ? "needs attention"
     : `${S.cfg.speakers.length} × ${S.cfg.ways.length}-way on ${S.cfg.output_device}`
       + (S.cfg.sub.enabled ? ` + subwoofer${S.cfg.sub.device ? " on " + S.cfg.sub.device : ""}` : "")
       + (S.cfg.tv_app.device && (S.cfg.sub.enabled || S.cfg.tv_app.speakers !== "tv") ? `; TV App from ${S.cfg.tv_app.device}` : "");
-  for (const id of ["run", "identify", "apply", "verify"]) $("#" + id).disabled = busy || S.errors.length > 0;
+  for (const id of ["run", "identify", "apply", "verify"]) $("#" + id).disabled = busy || acting || S.errors.length > 0;
+  $("#bypass").disabled = busy || acting;
   $("#cancel").hidden = !busy;
+  if (!busy) $("#cancel").disabled = false;
   $("#job").hidden = !busy;
   $("#bar").style.width = Math.round(job.progress * 100) + "%";
   $("#job-msg").textContent = job.message;
@@ -528,10 +550,27 @@ async function poll() {
   setTimeout(poll, S && S.job.running ? 400 : 2500);
 }
 
-function act(path, body, msgEl) {
+function act(path, body, msgEl, pendingMsg) {
   return async () => {
-    try { const r = await post(path, body && body()); if (msgEl) $(msgEl).textContent = r.message || ""; }
-    catch (e) { if (msgEl) $(msgEl).textContent = e.message; else alert(e.message); }
+    if (pendingMsg) {
+      acting = true;
+      savedKey = null;
+      if (msgEl) $(msgEl).textContent = pendingMsg;
+      if (S) update(S);
+    }
+    try {
+      const r = await post(path, body ? body() : {});
+      if (msgEl) $(msgEl).textContent = r.message || "";
+    } catch (e) {
+      if (msgEl) $(msgEl).textContent = e.message;
+      else alert(e.message);
+    } finally {
+      if (pendingMsg) {
+        acting = false;
+        savedKey = null;
+        if (S) update(S);
+      }
+    }
   };
 }
 
@@ -543,14 +582,43 @@ function act(path, body, msgEl) {
   $("#run").onclick = act("/api/run", () => ({ action: "measure", auto_apply: $("#auto_apply").checked }));
   $("#identify").onclick = act("/api/run", () => ({ action: "identify" }));
   $("#verify").onclick = act("/api/run", () => ({ action: "verify" }));
-  $("#cancel").onclick = act("/api/cancel");
+  $("#cancel").onclick = () => {
+    $("#cancel").disabled = true;
+    $("#job-msg").textContent = "Stopping…";
+    act("/api/cancel")();
+  };
   $("#prompt-yes").onclick = act("/api/answer", () => ({ ok: true }));
   $("#prompt-no").onclick = act("/api/answer", () => ({ ok: false }));
-  $("#apply").onclick = act("/api/apply", null, "#apply-msg");
-  $("#bypass").onclick = act("/api/bypass", null, "#apply-msg");
+  $("#apply").onclick = act("/api/apply", null, "#apply-msg", "Applying correction…");
+  $("#bypass").onclick = act("/api/bypass", null, "#apply-msg", "Turning correction off…");
+  $("#engine-off").onclick = act("/api/bypass", null, "#apply-msg", "Turning correction off…");
+  $("#engine").onclick = () => {
+    if (S.playback && !S.playback.enabled && !S.unapplied) {
+      act("/api/power", () => ({ on: true }), "#apply-msg", "Turning correction on…")();
+    } else if (S.has_design) {
+      act("/api/apply", null, "#apply-msg", "Applying correction…")();
+    }
+  };
   $("#mute").onclick = act("/api/mute", () => ({ mute: !S.playback.mute }));
   $("#source").onchange = act("/api/source", () => ({ name: $("#source").value }));
   $("#adjust-reset").onclick = () => { cfg.adjust = { speakers: [], sub: {} }; changedAdjust(true); };
+  $("#check-update").onclick = async () => {
+    const btn = $("#check-update"), out = $("#update-msg");
+    btn.disabled = true;
+    out.textContent = "Checking…";
+    try {
+      const r = await post("/api/update-check");
+      if (r.update && r.url) {
+        out.replaceChildren(r.message + " — ", el("a", { href: r.url, target: "_blank", rel: "noopener", textContent: "Download" }));
+      } else {
+        out.textContent = r.message || "";
+      }
+    } catch (e) {
+      out.textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
   const vol = $("#volume"), send = () => post("/api/volume", { value: Number(vol.value) }).catch(() => {});
   vol.oninput = () => {  // while dragging: show at once, send at most every 80 ms
     dragging = true;

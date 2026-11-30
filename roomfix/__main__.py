@@ -62,6 +62,10 @@ def main():
         _log_to_file()
 
     from .server import App, open_server
+    if not args.demo and not args.from_tray:
+        from . import config, engine, supervisor
+        if config.load().get("backend") == "camilladsp" and engine._yamls():
+            engine.ensure_running()
     kind = "roomfix demo" if args.demo else "roomfix"
     try:
         app = App(demo=args.demo)

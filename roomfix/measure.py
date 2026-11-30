@@ -65,10 +65,11 @@ def protect_response(cfg, wi, f):
 
 
 class Measurer:
-    def __init__(self, cfg, audio, progress=None, prompt=None, previous=None):
+    def __init__(self, cfg, audio, progress=None, prompt=None, previous=None, cancel=None):
         """previous: the test levels the last measurement with this setup found. The level
         search starts 12 dB below them instead of at START_DB: fewer, no inaudible, bursts."""
         self.previous = previous or {}
+        self.cancel = cancel
         errors = config.validate(cfg)
         if errors:
             raise RuntimeError(" ".join(errors))
@@ -89,11 +90,18 @@ class Measurer:
         self.ambient = None
 
     # ---- low level -------------------------------------------------------
+    def _check_cancel(self):
+        if self.cancel and self.cancel.is_set():
+            raise Cancelled()
+
     def _play(self, out, extra=1.0, device=None):
+        self._check_cancel()
         peak = np.max(np.abs(out)) if len(out) else 0.0
         if peak > self.limit * 1.0001:
             raise RuntimeError("Safety stop: test signal above the maximum level.")
-        return self.audio.playrec(out, extra, device) if device else self.audio.playrec(out, extra)
+        rec = self.audio.playrec(out, extra, device) if device else self.audio.playrec(out, extra)
+        self._check_cancel()
+        return rec
 
     def _driver_signal(self, drv, x, amp):
         """Signal for one driver: band-protected, scaled, never above the driver's limit."""

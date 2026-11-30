@@ -953,7 +953,8 @@ def test_apply_reloads_running_engines_and_keeps_the_old_files_when_refused(tmp_
     monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
     monkeypatch.setattr(engine, "WINDOWS", True)
     monkeypatch.setattr(engine, "_download", lambda: None)
-    monkeypatch.setattr(engine, "_startup_file", lambda: tmp_path / "roomfix.vbs")
+    monkeypatch.setattr(engine, "_startup_file", lambda: tmp_path / "roomfix.lnk")
+    monkeypatch.setattr(engine, "_legacy_startup_file", lambda: tmp_path / "roomfix.vbs")
     monkeypatch.setattr(engine, "camilla_stop", lambda: pytest.fail("the engines were stopped"))
     running = {"enabled": True, "source": "pc", "engines": [{"device": "DAC", "status": "running", "detail": ""}]}
     monkeypatch.setattr(supervisor, "reload", lambda: running)
@@ -968,7 +969,7 @@ def test_apply_reloads_running_engines_and_keeps_the_old_files_when_refused(tmp_
     assert engine.apply(cfg, None, written=written.extend) == "Correction is active (CamillaDSP)."
     assert checked == ["camilladsp.yml.new"]  # checked before it replaced anything
     assert written == list(files) and sorted(p.name for p in engine._yamls()) == ["camilladsp.yml"]
-    assert (tmp_path / "camilladsp.yml").read_text() == "new: 1\n" and (tmp_path / "roomfix.vbs").exists()
+    assert (tmp_path / "camilladsp.yml").read_text() == "new: 1\n" and (tmp_path / "roomfix.lnk").exists()
 
     def refuse(paths):
         raise RuntimeError("CamillaDSP rejected the configuration")
@@ -1140,3 +1141,71 @@ def test_paused_stops_waiting_supervisor(tmp_path, monkeypatch):
     with engine.paused(cfg):
         assert events == ["stop"]
     assert events == ["stop", "start"]
+
+
+def test_startup_shortcut_migrates_legacy_vbs_and_syncs_autostart(tmp_path, monkeypatch):
+    import copy
+    from roomfix import config
+    if sys.platform != "win32":
+        pytest.skip("Windows shortcut test")
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    lnk, vbs = tmp_path / "roomfix.lnk", tmp_path / "roomfix.vbs"
+    monkeypatch.setattr(engine, "WINDOWS", True)
+    monkeypatch.setattr(engine, "_startup_file", lambda: lnk)
+    monkeypatch.setattr(engine, "_legacy_startup_file", lambda: vbs)
+    (tmp_path / "camilladsp.yml").write_text("title: roomfix\n")
+    vbs.write_text("old vbs\n")
+    engine.startup_here()
+    assert lnk.exists() and not vbs.exists()
+    assert (tmp_path / "roomfix.ico").exists()
+    cfg = copy.deepcopy(config.DEFAULT)
+    cfg["autostart"] = False
+    engine.sync_autostart(cfg)
+    assert not lnk.exists()
+    cfg["autostart"] = True
+    engine.sync_autostart(cfg)
+    assert lnk.exists()
+
+
+def test_bypass_keeps_running_supervisor_alive(tmp_path, monkeypatch):
+    import copy
+    from roomfix import config
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    monkeypatch.setattr(engine, "WINDOWS", True)
+    calls = []
+    monkeypatch.setattr(supervisor, "request", lambda path, body=None, **kw: calls.append((path, body)) or {"enabled": False})
+    monkeypatch.setattr(engine, "camilla_stop", lambda: pytest.fail("supervisor should stay running"))
+    msg = engine.bypass(copy.deepcopy(config.DEFAULT))
+    assert calls == [("/api/power", {"on": False})]
+    assert "off" in msg.lower()
+
+
+def test_session_settle_cancels_immediately():
+    from roomfix import measure
+    cancel = threading.Event()
+    sess = engine.session([], cancel=cancel)
+    sess.ports = {"DAC": 0}
+    cancel.set()
+    t0 = time.monotonic()
+    with pytest.raises(measure.Cancelled):
+        sess.settle(timeout=30.0)
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_check_update_reports_newer_and_current_versions(monkeypatch):
+    import io
+    from roomfix import server
+
+    def fake_open(tag):
+        body = json.dumps({"tag_name": tag, "html_url": "https://example.com/rel"}).encode()
+        class Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        return lambda req, timeout=6: Resp(body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open("v99.0.0"))
+    res = server.check_update()
+    assert res["update"] is True and res["latest"] == "99.0.0" and "99.0.0" in res["message"]
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open("v" + server.__version__))
+    res = server.check_update()
+    assert res["update"] is False and "Up to date" in res["message"]

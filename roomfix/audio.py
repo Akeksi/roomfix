@@ -39,10 +39,10 @@ def list_devices(fresh=False):
 class Audio:
     simulated = False
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, cancel=None):
         self.fs = cfg["sample_rate"]
         devs = list_devices()
-        self.cfg, self.outputs = cfg, devs["outputs"]
+        self.cfg, self.outputs, self.cancel = cfg, devs["outputs"], cancel
         self.out = self._find(devs["outputs"], cfg["output_device"], "DAC")
         self.inp = self._find(devs["inputs"], cfg["input_device"], "microphone")
         self.in_ch = cfg["input_channel"]
@@ -85,11 +85,14 @@ class Audio:
         """
         from . import engine
         name = self.system_output()
-        with engine.session(configs) as engines:
+        with engine.session(configs, cancel=self.cancel) as engines:
             if settle:
-                engines.settle()
+                engines.settle(cancel=self.cancel)
             recs, levels = [], None
             for out in outs:
+                if self.cancel and self.cancel.is_set():
+                    from .measure import Cancelled
+                    raise Cancelled()
                 before = engines.buffers()
                 recs.append(self.playrec(out, extra, name))
                 after = engines.buffers()
@@ -163,8 +166,13 @@ class Audio:
                             dtype="float32", callback=on_input, extra_settings=extra_in), \
              sd.OutputStream(device=dev["index"], channels=n_out, samplerate=fs,
                              dtype="float32", callback=on_output, extra_settings=extra_out):
-            if not done.wait(len(rec) / fs + 10):
-                raise RuntimeError("Audio device stopped responding.")
+            deadline = time.monotonic() + len(rec) / fs + 10
+            while not done.wait(0.1):
+                if self.cancel and self.cancel.is_set():
+                    from .measure import Cancelled
+                    raise Cancelled()
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Audio device stopped responding.")
         if pos["xrun"]:
             raise RuntimeError("Audio glitch (buffer over/underrun) during measurement. "
                                "Close other audio programs and try again.")

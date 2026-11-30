@@ -10,12 +10,50 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, config, corrections, design, dsp, engine, measure, sim
+from . import __version__, audio, config, corrections, design, dsp, engine, measure, sim
 
 WEB = Path(__file__).parent / "web"
 MAX_BODY = 4 * 1024 * 1024
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 TARGETS = {(0.0, 0.0): "Flat", (-0.5, 0.0): "Slight downward tilt", (-0.8, 3.0): "Balanced", (-1.0, 6.0): "Warm"}
+RELEASES_API = "https://api.github.com/repos/Akeksi/roomfix/releases/latest"
+RELEASES_URL = "https://github.com/Akeksi/roomfix/releases"
+
+
+def _ver_tuple(text):
+    parts = []
+    for p in str(text or "").lstrip("vV").split("."):
+        num = "".join(ch for ch in p if ch.isdigit())
+        parts.append(int(num) if num else 0)
+    return tuple(parts)
+
+
+def check_update():
+    """Check GitHub Releases for a newer version of roomfix (on user request only)."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": f"roomfix/{__version__}",
+                                                        "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {"current": __version__, "latest": None, "update": False, "url": RELEASES_URL,
+                    "message": f"No releases published yet (running v{__version__})."}
+        raise RuntimeError(f"Could not check for updates (HTTP {exc.code}).")
+    except (OSError, ValueError):
+        raise RuntimeError("Could not reach GitHub to check for updates.")
+    latest = str(data.get("tag_name") or "").lstrip("vV")
+    url = data.get("html_url") or RELEASES_URL
+    if not latest:
+        return {"current": __version__, "latest": None, "update": False, "url": url,
+                "message": f"Up to date (v{__version__})."}
+    newer = _ver_tuple(latest) > _ver_tuple(__version__)
+    return {
+        "current": __version__, "latest": latest, "update": newer, "url": url,
+        "message": f"Update available: v{latest}" if newer else f"Up to date (v{__version__}).",
+    }
 
 
 class App:
@@ -32,7 +70,7 @@ class App:
                     "prompt": None, "error": None, "result": None}
         self._answer = threading.Event()
         self._answer_ok = False
-        self._cancel = False
+        self._cancel = threading.Event()
         self._span = (0, 1)
         self.lock = threading.RLock()
         self.seen = time.monotonic()  # when the page last asked something
@@ -110,11 +148,21 @@ class App:
 
     def state(self):
         self._follow()
+        if not self.demo and not self.job["running"]:
+            try:
+                disk_auto = config.load().get("autostart", True)
+                if disk_auto != self.cfg.get("autostart"):
+                    with self.lock:
+                        self.cfg["autostart"] = disk_auto
+                        self.settings_version += 1
+            except (OSError, ValueError):
+                pass
         layout = self.layout()
         saved = [dict(e, editable=e["editable"] and e.pop("layout") == layout) for e in corrections.entries()]
         with self.lock:
             job = dict(self.job)
         return {
+            "version": __version__,
             "cfg": self.cfg, "demo": self.demo, "devices": self.devices(), "errors": self.errors(),
             "job": job, "engine": engine.status(self.cfg), "design_version": self.design_version,
             "playback": engine.playback() if self.cfg["backend"] == "camilladsp" else None,
@@ -227,6 +275,7 @@ class App:
             for key in nested:
                 if key in new and not isinstance(new[key], dict):
                     raise ValueError(f"{key} must be an object.")
+            prev_autostart = self.cfg.get("autostart")
             for key in config.DEFAULT:
                 if key in new and key not in ("wiring_confirmed", "mic_cal_name", "correction"):
                     if key in nested:
@@ -234,6 +283,8 @@ class App:
                     else:
                         self.cfg[key] = new[key]
             self._save()
+            if not self.demo and self.cfg.get("autostart") != prev_autostart:
+                engine.sync_autostart(self.cfg)
             self.redesign()
 
     def set_calibration(self, name, text):
@@ -258,7 +309,7 @@ class App:
             errs = self.errors()
             if errs:
                 raise RuntimeError(errs[0])
-            self._cancel = False
+            self._cancel.clear()
             self.job.update(running=True, action=action, progress=0, message="Starting", active=None,
                             prompt=None, error=None, result=None)
         threading.Thread(target=self._run, args=(action, auto_apply), daemon=True).start()
@@ -268,11 +319,13 @@ class App:
         self._answer.set()
 
     def cancel(self):
-        self._cancel = True
+        self._cancel.set()
+        if self.job["running"]:
+            self.job["message"] = "Stopping…"
         self.answer(False)
 
     def _progress(self, frac, msg, active=None):
-        if self._cancel:
+        if self._cancel.is_set():
             raise measure.Cancelled()
         lo, hi = self._span
         self.job.update(progress=lo + (hi - lo) * frac, message=msg, active=active)
@@ -286,11 +339,12 @@ class App:
 
     def _run(self, action, auto_apply):
         try:
-            backend = sim.SimAudio(self.cfg, realtime=True) if self.demo else audio.Audio(self.cfg)
+            backend = sim.SimAudio(self.cfg, realtime=True) if self.demo else audio.Audio(self.cfg, cancel=self._cancel)
             with engine.paused(self.cfg):
                 # the levels the last measurement found with this setup: the search starts near them
                 previous = self.meas.get("levels") if self.meas and self.meas.get("layout") == self.layout() else None
-                m = measure.Measurer(self.cfg, backend, self._progress, self._prompt, previous=previous)
+                m = measure.Measurer(self.cfg, backend, self._progress, self._prompt, previous=previous,
+                                     cancel=self._cancel)
                 multi = len(self.cfg["ways"]) > 1
                 if action == "identify" or (multi and not self.state()["wiring_ok"]):
                     self._span = (0, 0.15 if action != "identify" else 1)
@@ -401,7 +455,7 @@ def make_handler(app):
                     message = app.apply()
                 elif self.path == "/api/bypass":
                     message = engine.bypass(app.cfg)
-                elif self.path in ("/api/volume", "/api/mute", "/api/source"):
+                elif self.path in ("/api/volume", "/api/mute", "/api/source", "/api/power"):
                     engine.set_playback(self.path, body)
                 elif self.path == "/api/correction/use":
                     message = app.use_correction(body.get("id"))
@@ -409,6 +463,8 @@ def make_handler(app):
                     app.rename_correction(body.get("id"), body.get("name", ""))
                 elif self.path == "/api/correction/delete":
                     app.delete_correction(body.get("id"))
+                elif self.path == "/api/update-check":
+                    return self._send(200, {"ok": True, **check_update()})
                 else:
                     return self._send(404, {"error": "not found"})
                 self._send(200, {"ok": True, "message": message, "state": app.state()})

@@ -276,6 +276,10 @@ def _yaml():
 
 
 def _startup_file():
+    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/roomfix.lnk"
+
+
+def _legacy_startup_file():
     return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/roomfix.vbs"
 
 
@@ -424,18 +428,84 @@ def wait_exit(pid, timeout):
         k32.CloseHandle(handle)
 
 
-def _startup_text():
+def _startup_icon():
+    """IconLocation for the Windows Startup shortcut: roomfix.exe's own icon, or roomfix.ico."""
+    if getattr(sys, "frozen", False):
+        return f"{sys.executable},0"
+    path = config.data_dir() / "roomfix.ico"
+    if not path.exists():
+        from . import logo
+        path.write_bytes(logo.ico())
+    return f"{path},0"
+
+
+def _write_startup(path=None):
+    """Create the Windows Startup shortcut (.lnk) with the roomfix logo and remove any legacy .vbs."""
     from . import supervisor
-    line = " ".join(f'""{arg}""' for arg in supervisor.command())
-    return f'CreateObject("WScript.Shell").Run "{line}", 0, False\n'
+    path = Path(path) if path is not None else _startup_file()
+    cmd = supervisor.command()
+    target, args = cmd[0], subprocess.list2cmdline(cmd[1:]) if len(cmd) > 1 else ""
+    env = dict(os.environ, RF_LNK=str(path), RF_TARGET=target, RF_ARGS=args,
+               RF_WORKDIR=str(Path(target).parent), RF_ICON=_startup_icon())
+    script = (
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:RF_LNK); "
+        "$s.TargetPath = $env:RF_TARGET; "
+        "$s.Arguments = $env:RF_ARGS; "
+        "$s.WorkingDirectory = $env:RF_WORKDIR; "
+        "$s.IconLocation = $env:RF_ICON; "
+        "$s.Description = 'roomfix'; "
+        "$s.Save()"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+                   env=env, check=True, capture_output=True, creationflags=0x08000000)
+    try:
+        _legacy_startup_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _remove_startup():
+    for path in (_startup_file(), _legacy_startup_file()):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def sync_autostart(cfg):
+    """Create or remove the Windows Startup shortcut according to cfg['autostart']."""
+    if not WINDOWS or cfg.get("backend") != "camilladsp":
+        return
+    if cfg.get("autostart"):
+        if _yamls():
+            _write_startup()
+    else:
+        _remove_startup()
 
 
 def startup_here():
-    """The correction starts with Windows (a Startup entry exists): from this roomfix. For
-    roomfix.exe installed where roomfix ran from Python before, or moved."""
-    path = _startup_file()
-    if WINDOWS and path.exists() and path.read_text(encoding="utf-8", errors="replace") != _startup_text():
-        path.write_text(_startup_text(), encoding="utf-8")
+    """The correction starts with Windows (a Startup entry exists): from this roomfix,
+    as a .lnk shortcut with the roomfix logo. Migrates any legacy roomfix.vbs."""
+    if WINDOWS and (_startup_file().exists() or _legacy_startup_file().exists()):
+        try:
+            _write_startup()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def ensure_running():
+    """Start the background supervisor (and tray icon) if a correction was applied earlier
+    and the supervisor is not running yet. Non-blocking."""
+    if not WINDOWS or not _yamls():
+        return
+    from . import supervisor
+    if supervisor.request("/api/status") is not None:
+        return
+    supervisor.switch_on()
+    flags = 0x00000008 | 0x00000200
+    subprocess.Popen(supervisor.command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
 
 
 def _yamls():
@@ -492,7 +562,7 @@ def _started(status):
     return active + "."
 
 
-def camilla_start(files, ports):
+def camilla_start(files, ports, cancel=None):
     """Start one engine per configuration file, without supervision (for measuring).
     ports: websocket ports, to query the engines."""
     _check(files)
@@ -502,7 +572,13 @@ def camilla_start(files, ports):
         port = ["-p", str(ports[i])] if ports else []
         procs.append((log, subprocess.Popen([str(_exe()), *port, "-o", str(log), str(path)],
                                             creationflags=0x08000000 | 0x00000008, close_fds=True)))  # no window, detached
-    time.sleep(2.0)
+    if cancel is not None:
+        if cancel.wait(2.0):
+            camilla_stop()
+            from .measure import Cancelled
+            raise Cancelled()
+    else:
+        time.sleep(2.0)
     for log, proc in procs:
         if proc.poll() is not None:
             camilla_stop()
@@ -559,11 +635,14 @@ def _request(port, command):
 class session:
     """Temporary engines, to measure through the system audio path. Stops them on exit."""
 
-    def __init__(self, configs):
-        self.configs = configs
+    def __init__(self, configs, cancel=None):
+        self.configs, self.cancel = configs, cancel
 
     def __enter__(self):
         import socket
+        if self.cancel and self.cancel.is_set():
+            from .measure import Cancelled
+            raise Cancelled()
         self.ports, files = {}, []
         for i, (device, conf) in enumerate(self.configs):
             with socket.socket() as sock:
@@ -573,7 +652,7 @@ class session:
             files[-1].write_text(yaml.safe_dump(conf, sort_keys=False), encoding="utf-8")
         _download()
         camilla_stop()
-        camilla_start(files, list(self.ports.values()))
+        camilla_start(files, list(self.ports.values()), cancel=self.cancel)
         return self
 
     def __exit__(self, *exc):
@@ -584,11 +663,17 @@ class session:
         """Playback buffer level of each engine: {device: samples, or None}."""
         return {device: _ws(port, "GetBufferLevel") for device, port in self.ports.items()}
 
-    def settle(self, timeout=90.0):
+    def settle(self, timeout=90.0, cancel=None):
         """Wait until every engine holds its buffer at the target level (stable latency)."""
+        cancel = cancel or self.cancel
         good, end = 0, time.monotonic() + timeout
         while good < 4 and time.monotonic() < end:
-            time.sleep(1.0)
+            if cancel is not None:
+                if cancel.wait(1.0):
+                    from .measure import Cancelled
+                    raise Cancelled()
+            else:
+                time.sleep(1.0)
             levels = list(self.buffers().values())
             ok = all(v is not None and abs(v - TARGET_LEVEL) < 0.06 * TARGET_LEVEL for v in levels)  # 1.3 ms
             good = good + 1 if ok else 0
@@ -658,9 +743,9 @@ def switch_to_files(cfg):
         return f"Demo: CamillaDSP config written to {_yaml()}"
     from . import supervisor
     if cfg["autostart"]:
-        _startup_file().write_text(_startup_text(), encoding="utf-16")
-    elif _startup_file().exists():
-        _startup_file().unlink()
+        _write_startup()
+    else:
+        _remove_startup()
     status = supervisor.reload()
     if status is not None:
         return _started(status)
@@ -674,9 +759,11 @@ def bypass(cfg):
         if WINDOWS:
             _eqapo_write("# roomfix: correction off\n")
         return "Correction is off."
+    if WINDOWS:
+        from . import supervisor
+        if supervisor.request("/api/power", {"on": False}) is not None:
+            return "Correction is off. Turn it back on from the top right or the tray icon."
     camilla_stop()
-    if WINDOWS and _startup_file().exists():
-        _startup_file().unlink()
     return "Correction is off. With CamillaDSP stopped, no sound reaches the DAC."
 
 

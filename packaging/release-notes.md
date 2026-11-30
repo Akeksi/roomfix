@@ -1,12 +1,12 @@
 roomfix as a Windows program: install it, start it from the Start menu.
 
-**Download `roomfix-setup-0.2.3.exe`** and run it. It installs roomfix for your Windows user
+**Download `roomfix-setup-0.2.4.exe`** and run it. It installs roomfix for your Windows user
 (no administrator rights needed) with a Start menu entry. roomfix opens its page in your
 browser. Windows may warn that the installer is from an unknown publisher (it is not code
 signed): choose "More info", then "Run anyway". Without installing:
-`roomfix-0.2.3-portable.zip`, unpack it and run `roomfix.exe`.
+`roomfix-0.2.4-portable.zip`, unpack it and run `roomfix.exe`.
 
-**Updating from 0.2.2:** run the new installer. It stops roomfix, replaces it and starts the
+**Updating from 0.2.3:** run the new installer. It stops roomfix, replaces it and starts the
 correction again; your measurements and saved corrections stay as they are.
 
 You also need [VB-CABLE](https://vb-audio.com/Cable/) (for the CamillaDSP engine) and a
@@ -14,20 +14,22 @@ measurement microphone. See the README for the setup.
 
 ## New in this version
 
-- **Clean shutdown and tray reliability.** Stopping roomfix now waits until the background
-  supervisor has closed so no tray icon is left behind. Switching saved corrections from
-  the tray menu runs off the UI thread so the tray stays responsive, and Win32 GDI/icon
-  handles are freed on exit.
-- **Equalizer APO polarity inversion.** Reversed-polarity speakers and manual polarity
-  flips are now exported to Equalizer APO (`Copy: R=-1*R`), matching CamillaDSP.
-- **Stronger file, locking, and download safety.** Settings, volume state, and saved
-  corrections are written atomically with unique temporary files; supervisor volume pushes
-  no longer race with engine reloads; the downloaded CamillaDSP binary is verified against
-  its SHA-256 checksum; Windows autostart scripts handle non-ASCII user paths cleanly; and
-  loaded measurement files are closed immediately on Windows.
-- **Measurement, DSP, and API hardening.** Per-device idle wakeup silence for dual-device
-  setups, zero-noise and high-crossover safety guards, faster IFFT speaker polarity check,
-  and stricter JSON/header/size validation on the local HTTP APIs.
+- **Apply & GUI responsiveness fixes.** Fixed `"send a JSON object"` when clicking **Apply
+  correction** or **Turn correction off**; buttons now show immediate progress feedback while
+  applying or switching corrections; and clicking **Stop** during a measurement or engine
+  settling cancels immediately.
+- **Sticky toolbar, quick on/off, and version / update check.** The top toolbar stays visible
+  while scrolling; the top-right status badge works as a quick **Apply / Turn on** button when
+  correction is off, with a **Turn off** button right beside it when on; and the page and tray
+  menu display the running version with an on-demand **Check for updates** button.
+- **Automatic startup & Windows Startup shortcut with logo.** Starting `roomfix` now
+  automatically starts your earlier applied correction and tray icon if not already running.
+  Replaced the legacy `roomfix.vbs` startup script with a proper `roomfix.lnk` shortcut with
+  the roomfix logo, added **Start correction with Windows** directly in the Result bar and
+  the tray icon menu, and made **Turn correction off** pause the supervisor instead of closing
+  the tray icon.
+- **Refreshed logo & high-DPI installer polish.** Updated the roomfix app and tray icons,
+  and improved the Windows installer layout and checkbox rendering on high-DPI displays.
 
 ## What it does
 

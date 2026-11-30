@@ -11,10 +11,11 @@ import zlib
 
 import numpy as np
 
-from . import config, corrections
+from . import __version__, config, corrections
 
 log = logging.getLogger("roomfix.engine")
-COLORS = {"on": (60, 190, 140), "muted": (235, 160, 50), "waiting": (225, 85, 85), "off": (130, 136, 142)}
+COLORS = {"on": (62, 206, 150), "muted": (245, 172, 54), "waiting": (240, 92, 92), "off": (192, 198, 204)}
+OUTLINE = np.array((12.0, 17.0, 20.0))
 
 
 def source_name(status):
@@ -49,24 +50,57 @@ def correction_label(cid):
 
 # ---- icons ---------------------------------------------------------------
 def _picture(state, size):
-    """A loudspeaker as RGBA [size, size, 4]: sound waves when on, a cross when not."""
-    n = size * 4  # drawn larger and averaged down, for smooth edges
-    y, x = (np.mgrid[0:n, 0:n] + 0.5) / n
-    dy = np.abs(y - 0.5)
-    # as large as the notification area's own icons: the cone fills the height
-    shape = ((x > 0.03) & (x <= 0.24) & (dy < 0.17)) | ((x > 0.22) & (x < 0.50) & (dy < 0.17 + (x - 0.22) * 1.15))
+    """A rounded loudspeaker as RGBA [size, size, 4] with a dark outline and soft shadow
+    so every state reads clearly on both light and dark Windows taskbars."""
+    from . import logo
+    y, x = (np.mgrid[0:size, 0:size] + 0.5) / size
+    px = 1.0 / size
+
+    # Rounded loudspeaker filling the notification-area icon height (like Windows' own speaker),
+    # leaving just enough margin for the crisp dark outline.
+    body = logo._sd_round_box(x, y, 0.17, 0.50, 0.105, 0.165, 0.042)
+    cone = logo._sd_polygon(x, y, [(0.22, 0.34), (0.48, 0.13), (0.48, 0.87), (0.22, 0.66)]) - 0.032
+    shape = np.minimum(body, cone)
+
     if state in ("on", "waiting"):
-        r = np.hypot(x - 0.47, y - 0.5)
-        beam = (x > 0.55) & (dy < (x - 0.45) * 1.5)
-        shape |= beam & ((np.abs(r - 0.21) < 0.055) | (np.abs(r - 0.39) < 0.055))
+        ang = np.abs(np.arctan2(y - 0.50, x - 0.47))
+        arc_max = 0.78
+        for rad in (0.22, 0.40):
+            a = np.clip(ang, 0.0, arc_max)
+            cx = 0.47 + rad * np.cos(a)
+            cy = 0.50 + rad * np.sin(a) * np.where(y >= 0.50, 1.0, -1.0)
+            shape = np.minimum(shape, np.hypot(x - cx, y - cy) - 0.044)
     else:
-        u, v = x - 0.77, y - 0.5
-        shape |= (np.abs(u) < 0.19) & (np.abs(v) < 0.19) & ((np.abs(u - v) < 0.075) | (np.abs(u + v) < 0.075))
-    alpha = shape.reshape(size, 4, size, 4).mean(axis=(1, 3))
-    img = np.zeros((size, size, 4), np.uint8)
-    img[..., :3] = COLORS[state]
-    img[..., 3] = np.round(alpha * 255)
-    return img
+        d1 = logo._sd_segment(x, y, 0.62, 0.32, 0.90, 0.68) - 0.048
+        d2 = logo._sd_segment(x, y, 0.62, 0.68, 0.90, 0.32) - 0.048
+        shape = np.minimum(shape, np.minimum(d1, d2))
+
+    # Crisp dark outline + subtle drop shadow for contrast on both light and dark taskbars
+    outline_w = max(0.038, 1.05 * px)
+    fill_a = logo._aa(shape, px)
+    rim_a = logo._aa(shape - outline_w, px)
+    sh_body = logo._sd_round_box(x - 0.015, y - 0.03, 0.17, 0.50, 0.105, 0.165, 0.042)
+    sh_cone = logo._sd_polygon(x - 0.015, y - 0.03, [(0.22, 0.34), (0.48, 0.13), (0.48, 0.87), (0.22, 0.66)]) - 0.032
+    sh_d = np.minimum(sh_body, sh_cone) - outline_w
+    shadow_a = 0.32 * np.clip(1.0 - np.maximum(sh_d, 0.0) / max(0.06, 1.5 * px), 0.0, 1.0)
+
+    # Subtle top-to-bottom shading on the colored fill
+    base = np.array(COLORS[state], float)
+    top_col = np.minimum(base * 1.12 + 12.0, 255.0)
+    bot_col = base * 0.86
+    shade = np.clip((y - 0.20) / 0.60, 0.0, 1.0)[..., None]
+    fill_col = top_col * (1.0 - shade) + bot_col * shade
+
+    # Composite in premultiplied alpha: shadow -> dark outline -> colored fill
+    out_a = shadow_a
+    out_rgb = OUTLINE * shadow_a[..., None]
+    out_rgb = OUTLINE * rim_a[..., None] + out_rgb * (1.0 - rim_a[..., None])
+    out_a = rim_a + out_a * (1.0 - rim_a)
+    out_rgb = fill_col * fill_a[..., None] + out_rgb * (1.0 - fill_a[..., None])
+    out_a = fill_a + out_a * (1.0 - fill_a)
+
+    rgb = np.where(out_a[..., None] > 1e-6, out_rgb / np.maximum(out_a[..., None], 1e-6), 0.0)
+    return np.concatenate([rgb, (out_a * 255.0)[..., None]], axis=-1).round().clip(0, 255).astype(np.uint8)
 
 
 def _png(img):
@@ -320,7 +354,10 @@ class Tray:
             self.icons[state] = self.u.LoadImageW(None, str(path), 1, size, size, 0x10)
         data = self._data()
         data.flags, data.message, data.icon, data.tip = 1 | 2 | 4, WM_ICON, self.icons[state], text[:127]
-        if self.s.Shell_NotifyIconW(0 if add else 1, ctypes.byref(data)):
+        ok = self.s.Shell_NotifyIconW(0 if add else 1, ctypes.byref(data))
+        if not ok and not add:
+            ok = self.s.Shell_NotifyIconW(0, ctypes.byref(data))
+        if ok:
             self.shown = (state, text)
 
     def _keys(self, want):
@@ -418,8 +455,11 @@ class Tray:
         item(top, "Correction on", lambda: self._act(self.sup.set_enabled), checked=on)
         item(top, "Volume keys set this volume", lambda: self._act(self.sup.set_keys, show=False),
              checked=status["keys"])
+        item(top, "Start correction with Windows", self._toggle_autostart,
+             checked=config.load().get("autostart", True))
         u.AppendMenuW(top, MF_SEPARATOR, 0, None)
         item(top, "Open log folder", lambda: os.startfile(config.data_dir()))
+        item(top, f"Version {__version__}")
         item(top, "Stop correction and close", self.sup.quit.set)
         point = self.w.POINT()
         u.GetCursorPos(ctypes.byref(point))
@@ -429,6 +469,18 @@ class Tray:
         u.DestroyMenu(top)
         if actions.get(chosen):
             actions[chosen]()
+
+    def _toggle_autostart(self):
+        from . import engine
+        cfg = config.load()
+        cfg["autostart"] = not cfg.get("autostart", True)
+        config.save(cfg)
+        try:
+            engine.sync_autostart(cfg)
+        except Exception:
+            log.exception("could not update startup shortcut")
+            return self._show("Could not update startup", None)
+        self._show("Starts with Windows" if cfg["autostart"] else "Won't start with Windows", None)
 
     @staticmethod
     def _open_page():

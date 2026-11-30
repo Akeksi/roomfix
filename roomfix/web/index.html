@@ -9,7 +9,7 @@
 </head>
 <body>
 <header>
-  <h1>roomfix</h1>
+  <h1>roomfix <span id="version" class="ver"></span></h1>
   <span id="playback" class="playback" hidden title="Volume of everything that plays through the correction. It is the same on all output devices, so the balance between speakers and subwoofer stays as measured.">
     <button id="mute" type="button">Mute</button>
     <input id="volume" type="range" min="-60" max="0" step="0.5" aria-label="Volume">
@@ -17,7 +17,8 @@
     <select id="source" aria-label="Source" hidden title="PC: what Windows plays, through the correction, on every output device. TV App: what the TV's own apps play, from the S/PDIF input (see Setup)."></select>
   </span>
   <span id="demo" class="chip" hidden>Demo: simulated speakers</span>
-  <span id="engine" class="chip"></span>
+  <button id="engine" type="button" class="chip" disabled></button>
+  <button id="engine-off" type="button" class="chip" hidden title="Turn correction off">Turn off</button>
 </header>
 <main>
   <details id="setup" class="card">
@@ -105,6 +106,7 @@
       <button id="apply" class="primary" type="button">Apply correction</button>
       <button id="bypass" type="button">Turn correction off</button>
       <button id="verify" type="button">Measure result again</button>
+      <label id="autostart-result-wrap" class="check" data-help="Starts the playback engine when you log in, so that the correction is always on. roomfix itself does not need to run."><input id="autostart-result" type="checkbox"> Start correction with Windows</label>
       <span id="unapplied" class="chip bad" hidden>Changed: not applied yet</span>
       <span id="apply-msg" class="muted"></span>
     </div>
@@ -149,6 +151,11 @@
     <div class="scroll"><table id="saved-list" class="saved"></table></div>
     <p id="saved-msg" class="muted"></p>
   </section>
+  <footer class="about">
+    <span id="about-version" class="muted"></span>
+    <button id="check-update" type="button">Check for updates</button>
+    <span id="update-msg" class="muted"></span>
+  </footer>
 </main>
 <div id="closed" class="closed" role="status" hidden>roomfix has been closed. Open it again from its icon in the
   notification area (bottom right), or start roomfix.</div>

@@ -32,7 +32,7 @@ OutputBaseFilename=roomfix-setup-{#Version}
 SetupIconFile={#Icon}
 UninstallDisplayIcon={app}\roomfix.exe
 UninstallDisplayName=roomfix
-WizardStyle=modern
+WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -42,11 +42,13 @@ CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
-Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [InstallDelete]
 ; the libraries of the version before: not mixed with the new ones
 Type: filesandordirs; Name: "{app}\_internal"
+; migrate away from legacy startup script
+Type: files; Name: "{userstartup}\roomfix.vbs"
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -66,6 +68,61 @@ Filename: "{app}\roomfix.exe"; Parameters: "--quit"; Flags: runhidden waituntilt
 [Code]
 var
   Running: Boolean;
+  DesktopCheck, LaunchCheck: TNewCheckBox;
+
+procedure DesktopCheckClick(Sender: TObject);
+begin
+  if WizardForm.TasksList.Items.Count > 0 then
+    WizardForm.TasksList.Checked[0] := DesktopCheck.Checked;
+end;
+
+procedure LaunchCheckClick(Sender: TObject);
+begin
+  if WizardForm.RunList.Items.Count > 0 then
+    WizardForm.RunList.Checked[0] := LaunchCheck.Checked;
+end;
+
+procedure InitializeWizard;
+begin
+  { Trim the excess vertical empty space on simple wizard pages. }
+  WizardForm.ClientHeight := ScaleY(290);
+  { Native TNewCheckBox avoids TNewCheckListBox checkbox clipping at high DPI (e.g. 250%). }
+  WizardForm.TasksList.Visible := False;
+  DesktopCheck := TNewCheckBox.Create(WizardForm);
+  DesktopCheck.Parent := WizardForm.SelectTasksPage;
+  DesktopCheck.Left := WizardForm.TasksList.Left;
+  DesktopCheck.Top := WizardForm.TasksList.Top + ScaleY(4);
+  DesktopCheck.Width := WizardForm.TasksList.Width;
+  DesktopCheck.Height := ScaleY(24);
+  DesktopCheck.Caption := ExpandConstant('{cm:CreateDesktopIcon}');
+  DesktopCheck.Checked := False;
+  DesktopCheck.OnClick := @DesktopCheckClick;
+
+  LaunchCheck := TNewCheckBox.Create(WizardForm);
+  LaunchCheck.Parent := WizardForm.FinishedPage;
+  LaunchCheck.Left := WizardForm.RunList.Left;
+  LaunchCheck.Top := WizardForm.RunList.Top;
+  LaunchCheck.Width := WizardForm.RunList.Width;
+  LaunchCheck.Height := ScaleY(24);
+  LaunchCheck.Visible := False;
+  LaunchCheck.OnClick := @LaunchCheckClick;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (WizardForm.RunList.Items.Count > 0) then
+  begin
+    WizardForm.RunList.Visible := False;
+    LaunchCheck.Left := WizardForm.RunList.Left;
+    LaunchCheck.Top := WizardForm.RunList.Top;
+    LaunchCheck.Width := WizardForm.RunList.Width;
+    LaunchCheck.Caption := WizardForm.RunList.ItemCaption[0];
+    LaunchCheck.Checked := WizardForm.RunList.Checked[0];
+    LaunchCheck.Visible := True;
+  end
+  else
+    LaunchCheck.Visible := False;
+end;
 
 function WasRunning: Boolean;
 begin
@@ -93,6 +150,7 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    DeleteFile(ExpandConstant('{userstartup}\roomfix.lnk'));
     Startup := ExpandConstant('{userstartup}\roomfix.vbs');
     if LoadStringFromFile(Startup, Text) then
       if Pos(Lowercase(ExpandConstant('{app}')), Lowercase(String(Text))) > 0 then
