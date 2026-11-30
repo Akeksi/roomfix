@@ -955,6 +955,8 @@ def test_apply_reloads_running_engines_and_keeps_the_old_files_when_refused(tmp_
     monkeypatch.setattr(engine, "_download", lambda: None)
     monkeypatch.setattr(engine, "_startup_file", lambda: tmp_path / "roomfix.lnk")
     monkeypatch.setattr(engine, "_legacy_startup_file", lambda: tmp_path / "roomfix.vbs")
+    if sys.platform != "win32":
+        monkeypatch.setattr(engine, "_write_startup", lambda path=None: (tmp_path / "roomfix.lnk").write_bytes(b"lnk"))
     monkeypatch.setattr(engine, "camilla_stop", lambda: pytest.fail("the engines were stopped"))
     running = {"enabled": True, "source": "pc", "engines": [{"device": "DAC", "status": "running", "detail": ""}]}
     monkeypatch.setattr(supervisor, "reload", lambda: running)

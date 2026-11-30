@@ -458,7 +458,8 @@ def _write_startup(path=None):
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-                   env=env, check=True, capture_output=True, creationflags=0x08000000)
+                   env=env, check=True, capture_output=True,
+                   creationflags=0x08000000 if sys.platform == "win32" else 0)
     try:
         _legacy_startup_file().unlink(missing_ok=True)
     except OSError:
