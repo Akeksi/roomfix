@@ -11,7 +11,6 @@ dist/
 *.spec
 
 # Local tooling and data that must never be pushed
-.claude/
 *.log
 *.npz
 settings.json
