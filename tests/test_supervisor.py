@@ -429,6 +429,38 @@ def test_tray_icon_tells_the_state(tmp_path, monkeypatch):
     assert ico[6 + 16 * (len(logo.ICO_SIZES) - 1)] == 0  # (256 is written as 0)
 
 
+def test_async_volume_push_coalesces_without_blocking(tmp_path, monkeypatch):
+    world, sup = setup(tmp_path, monkeypatch)
+    world.run(sup, 2)
+    orig_ask = world.ask
+
+    def slow_ask(port, command):
+        if isinstance(command, dict) and "SetVolume" in command:
+            time.sleep(0.08)
+        return orig_ask(port, command)
+
+    sup.ask = slow_ask
+    try:
+        t0 = time.monotonic()
+        for _ in range(15):
+            sup.set_volume(delta=-2.0, sync=False)
+        elapsed = time.monotonic() - t0
+        # 15 rapid key repeats must not block on slow engine IPC
+        assert elapsed < 0.05 and sup.status()["volume"] == pytest.approx(-30.0)
+        # Background worker catches up and coalesces to the final volume
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if all(e.sent == (-30.0, False) for e in sup._all()):
+                break
+            time.sleep(0.02)
+        assert all(e.sent == (-30.0, False) for e in sup._all())
+    finally:
+        sup.quit.set()
+        sup.stop()
+    saved = json.loads((tmp_path / "volume.json").read_text(encoding="utf-8"))
+    assert saved["volume"] == pytest.approx(-30.0)
+
+
 def test_osd_renders_apple_pill_states():
     import numpy as np
     from roomfix import osd

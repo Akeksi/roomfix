@@ -319,6 +319,9 @@ class Supervisor:
         self._restart = False
         self.switched = None  # (id, when) of the last switch to a saved correction
         self.listeners = []  # told when the API changed the volume, mute or power: the tray shows it
+        self._push_event = threading.Event()
+        self._save_dirty = False
+        self._push_thread = None
 
     def _build(self, files, tv_app):
         self.files, self.tv_app = list(files), _paths(tv_app)
@@ -379,6 +382,11 @@ class Supervisor:
                 log.exception("engine check failed")
 
     def stop(self):
+        self._push_event.set()
+        with self.lock:
+            if self._save_dirty:
+                self._save_dirty = False
+                self._changed()
         with self.engine_lock:
             for eng in self._all():
                 eng.stop()
@@ -427,6 +435,31 @@ class Supervisor:
             for eng in self._all():
                 eng.push()
 
+    def _schedule_push(self):
+        """Wake the coalescing background pusher so keyboard hotkeys never block the Win32 UI thread."""
+        with self.lock:
+            if self._push_thread is None or not self._push_thread.is_alive():
+                self._push_thread = threading.Thread(target=self._push_loop, daemon=True)
+                self._push_thread.start()
+        self._push_event.set()
+
+    def _push_loop(self):
+        while not self.quit.is_set():
+            if not self._push_event.wait(0.25):
+                if self._save_dirty:
+                    with self.lock:
+                        if self._save_dirty:
+                            self._save_dirty = False
+                            self._changed()
+                continue
+            self._push_event.clear()
+            if self.quit.is_set():
+                break
+            try:
+                self._push_all()
+            except Exception:
+                log.exception("volume push failed")
+
     def set_source(self, name):
         """Play from the PC ("pc") or from the TV's apps ("tv_app"). The engines of the other
         source stop, those of this one start, at the volume in force."""
@@ -459,20 +492,34 @@ class Supervisor:
         self._push_all()
         return self.status()
 
-    def set_volume(self, value=None, delta=None, unmute=False):
+    def set_volume(self, value=None, delta=None, unmute=False, sync=True):
         with self.lock:
             self.volume = self._clamp(self.volume + float(delta) if delta is not None else value)
             if unmute or (delta is not None and float(delta) > 0):
                 self.mute = False  # turning it up unmutes, like a volume key
-            self._changed()
-        self._push_all()
+            if sync:
+                self._save_dirty = False
+                self._changed()
+            else:
+                self._save_dirty = True
+        if sync:
+            self._push_all()
+        else:
+            self._schedule_push()
         return self.status()
 
-    def set_mute(self, mute=None):
+    def set_mute(self, mute=None, sync=True):
         with self.lock:
             self.mute = (not self.mute) if mute is None else bool(mute)
-            self._changed()
-        self._push_all()
+            if sync:
+                self._save_dirty = False
+                self._changed()
+            else:
+                self._save_dirty = True
+        if sync:
+            self._push_all()
+        else:
+            self._schedule_push()
         return self.status()
 
     def restart(self):

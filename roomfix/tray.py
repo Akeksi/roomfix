@@ -318,8 +318,8 @@ class Tray:
                 self._menu()
             elif msg == WM_HOTKEY and wparam in KEYS:
                 steps = KEYS[wparam][2]
-                self._act(self.sup.set_mute if steps is None
-                          else lambda: self.sup.set_volume(delta=steps * self.sup.status()["step_db"]),
+                self._act(lambda: self.sup.set_mute(sync=False) if steps is None
+                          else self.sup.set_volume(delta=steps * self.sup.status()["step_db"], sync=False),
                           fast=steps is not None)
             elif msg == WM_OSD:
                 err, self._osd_error = self._osd_error, None
