@@ -2,8 +2,9 @@
 
 Rendered analytically with numpy signed distance fields (zero external GUI or image
 dependencies) into premultiplied 32-bit BGRA bitmaps suitable for Win32
-`UpdateLayeredWindow`. Static glass card layers are cached by `(size, mode)` so
-volume-key animation frames composite in a few milliseconds.
+`UpdateLayeredWindow`. Static glass card layers and speaker icons are cached, and
+dynamic elements (progress bar, glow, text) are composited only inside their tight
+bounding boxes so held volume keys track smoothly at 60 fps.
 """
 from functools import lru_cache
 
@@ -12,21 +13,21 @@ import numpy as np
 from . import logo
 
 # Luminous emerald accent (matching roomfix's brand palette) on dark frosted glass
-GLASS_TOP = np.array((34.0, 41.0, 44.0))
-GLASS_BOT = np.array((18.0, 22.0, 25.0))
-GLASS_ALPHA = 0.87
+GLASS_TOP = np.array((34.0, 41.0, 44.0), dtype=np.float32)
+GLASS_BOT = np.array((18.0, 22.0, 25.0), dtype=np.float32)
+GLASS_ALPHA = np.float32(0.87)
 
-EMERALD_LO = np.array((34.0, 184.0, 126.0))
-EMERALD_MID = np.array((62.0, 214.0, 154.0))
-EMERALD_HI = np.array((122.0, 244.0, 192.0))
-EMERALD_GLOW = np.array((56.0, 210.0, 150.0))
+EMERALD_LO = np.array((34.0, 184.0, 126.0), dtype=np.float32)
+EMERALD_MID = np.array((62.0, 214.0, 154.0), dtype=np.float32)
+EMERALD_HI = np.array((122.0, 244.0, 192.0), dtype=np.float32)
+EMERALD_GLOW = np.array((56.0, 210.0, 150.0), dtype=np.float32)
 
-AMBER = np.array((246.0, 178.0, 62.0))
-AMBER_GLOW = np.array((245.0, 172.0, 54.0))
-CORAL = np.array((242.0, 108.0, 96.0))
-MUTED_SLATE = np.array((168.0, 180.0, 186.0))
-SPEAKER_COL = np.array((236.0, 244.0, 240.0))
-TEXT_COL = np.array((244.0, 248.0, 246.0))
+AMBER = np.array((246.0, 178.0, 62.0), dtype=np.float32)
+AMBER_GLOW = np.array((245.0, 172.0, 54.0), dtype=np.float32)
+CORAL = np.array((242.0, 108.0, 96.0), dtype=np.float32)
+MUTED_SLATE = np.array((168.0, 180.0, 186.0), dtype=np.float32)
+SPEAKER_COL = np.array((236.0, 244.0, 240.0), dtype=np.float32)
+TEXT_COL = np.array((244.0, 248.0, 246.0), dtype=np.float32)
 
 
 def _over(dst_rgb, dst_a, src_rgb, src_a):
@@ -80,7 +81,7 @@ def layout(text, has_bar, scale=1.0, text_width=None):
 
 @lru_cache(maxsize=12)
 def _glass_base(w, h, pad, card_w, card_h, has_bar, scale_key):
-    """Cached premultiplied `(rgb, alpha, card_sd, track_sd)` of the dark frosted glass pill."""
+    """Cached premultiplied `(rgb, alpha, card_mask, track_sd, x, y)` of the dark frosted glass pill."""
     k = scale_key / 100.0
     y, x = np.mgrid[0:h, 0:w].astype(np.float64) + 0.5
     cx = pad + card_w * 0.5
@@ -95,7 +96,6 @@ def _glass_base(w, h, pad, card_w, card_h, has_bar, scale_key):
     amb_a = 0.38 * np.exp(-((np.maximum(sh_amb_sd, 0.0) / max(10.5 * k, 1.0)) ** 1.75))
     con_a = 0.28 * np.exp(-((np.maximum(sh_con_sd, 0.0) / max(3.2 * k, 1.0)) ** 1.6))
     sh_a = np.clip(amb_a + con_a * (1.0 - amb_a), 0.0, 0.58)
-    # Only render shadow outside the glass body so translucent glass stays crisp and clean
     outside = 1.0 - logo._aa(card_sd, 1.0)
     dst_a = sh_a * outside
     dst_rgb = np.zeros((h, w, 3), dtype=np.float64)
@@ -103,7 +103,7 @@ def _glass_base(w, h, pad, card_w, card_h, has_bar, scale_key):
     # 2. Translucent obsidian-slate glass body with vertical gradient
     card_a = logo._aa(card_sd, 1.0)
     t_y = np.clip((y - pad) / max(card_h, 1.0), 0.0, 1.0)
-    body_rgb = GLASS_TOP * (1.0 - t_y[..., None]) + GLASS_BOT * t_y[..., None]
+    body_rgb = GLASS_TOP.astype(np.float64) * (1.0 - t_y[..., None]) + GLASS_BOT.astype(np.float64) * t_y[..., None]
 
     # Delicate upper-half frosted glass sheen
     sheen = np.clip(1.0 - t_y * 2.1, 0.0, 1.0) ** 1.8 * 0.055
@@ -117,63 +117,58 @@ def _glass_base(w, h, pad, card_w, card_h, has_bar, scale_key):
     # Subtle outer dark hairline for contrast on very light wallpapers
     outer_line = logo._aa(np.abs(card_sd - 0.35 * k) - 0.45 * k, 1.0) * 0.22
     dst_rgb, dst_a = _over(dst_rgb, dst_a, np.zeros((h, w, 3)), outer_line)
-    dst_rgb, dst_a = _over(dst_rgb, dst_a, body_rgb, card_a * GLASS_ALPHA)
+    dst_rgb, dst_a = _over(dst_rgb, dst_a, body_rgb, card_a * float(GLASS_ALPHA))
 
     track_sd = None
     if has_bar:
         tl, tr, tr_r = pad + 64.0 * k, pad + 230.0 * k, 5.0 * k
         track_sd = _sd_capsule(x, y, tl + tr_r, tr - tr_r, cy, tr_r)
         track_a = logo._aa(track_sd, 1.0)
-        # Recessed translucent track with subtle inner shadow at top
         inner_top = np.clip((cy - y) / max(tr_r, 1.0), 0.0, 1.0)
         trough_rgb = np.full((h, w, 3), 255.0)
         trough_a = track_a * (0.12 - 0.03 * inner_top)
         dst_rgb, dst_a = _over(dst_rgb, dst_a, trough_rgb, trough_a)
-        # Hairline rim around the track
         t_rim = logo._aa(np.abs(track_sd + 0.4 * k) - 0.4 * k, 1.0) * 0.07
         dst_rgb, dst_a = _over(dst_rgb, dst_a, np.full((h, w, 3), 255.0), t_rim)
 
     return (dst_rgb.astype(np.float32), dst_a.astype(np.float32),
-            logo._aa(card_sd, 1.0).astype(np.float32),
+            card_a.astype(np.float32),
             None if track_sd is None else track_sd.astype(np.float32),
             x.astype(np.float32), y.astype(np.float32))
 
 
-def _draw_speaker(x, y, cx, cy, k, level, muted):
-    """Return `(speaker_rgb, speaker_a)` for a crisp Apple-style rounded loudspeaker."""
-    # Normalize into local icon space [-0.5, 0.5] of a 24*k box
+@lru_cache(maxsize=16)
+def _speaker_sprite(box_size, scale_key, n_arcs, muted):
+    """Cached premultiplied `(rgb, alpha)` sprite for the loudspeaker icon (5 discrete states)."""
+    k = scale_key / 100.0
     s = 24.0 * k
-    ux = (x - cx) / s + 0.5
-    uy = (y - cy) / s + 0.5
+    y, x = np.mgrid[0:box_size, 0:box_size].astype(np.float64) + 0.5
+    half = box_size * 0.5
+    ux = (x - half) / s + 0.5
+    uy = (y - half) / s + 0.5
     px = 1.0 / s
 
-    # Slightly shifted left to leave room for 3 concentric sound-wave arcs
     body = logo._sd_round_box(ux, uy, 0.21, 0.50, 0.095, 0.145, 0.042)
     cone = logo._sd_polygon(ux, uy, [(0.25, 0.355), (0.48, 0.17), (0.48, 0.83), (0.25, 0.645)]) - 0.030
     spk_sd = np.minimum(body, cone)
     spk_a = logo._aa(spk_sd, px)
 
+    out_rgb = np.zeros((box_size, box_size, 3), dtype=np.float64)
+    out_a = np.zeros((box_size, box_size), dtype=np.float64)
+
     if muted:
-        # Clean rounded cross beside the speaker cone
         d1 = logo._sd_segment(ux, uy, 0.62, 0.35, 0.88, 0.65) - 0.040
         d2 = logo._sd_segment(ux, uy, 0.62, 0.65, 0.88, 0.35) - 0.040
         cross_a = logo._aa(np.minimum(d1, d2), px)
-        out_rgb = np.zeros(x.shape + (3,), dtype=np.float64)
-        out_a = np.zeros(x.shape, dtype=np.float64)
-        out_rgb, out_a = _over(out_rgb, out_a, AMBER * 0.92, spk_a * 0.88)
-        out_rgb, out_a = _over(out_rgb, out_a, AMBER, cross_a)
-        return out_rgb, out_a
+        out_rgb, out_a = _over(out_rgb, out_a, AMBER.astype(np.float64) * 0.92, spk_a * 0.88)
+        out_rgb, out_a = _over(out_rgb, out_a, AMBER.astype(np.float64), cross_a)
+        return out_rgb.astype(np.float32), out_a.astype(np.float32)
 
-    # Dynamic arcs: 0 at silence, 1 low, 2 mid, 3 high
-    n_arcs = 0 if level <= 0.01 else (1 if level <= 0.34 else (2 if level <= 0.68 else 3))
     ang = np.abs(np.arctan2(uy - 0.50, ux - 0.47))
     arc_radii = (0.17, 0.30, 0.43)
     arc_spans = (0.64, 0.70, 0.74)
 
-    out_rgb = np.zeros(x.shape + (3,), dtype=np.float64)
-    out_a = np.zeros(x.shape, dtype=np.float64)
-    out_rgb, out_a = _over(out_rgb, out_a, SPEAKER_COL, spk_a)
-
+    out_rgb, out_a = _over(out_rgb, out_a, SPEAKER_COL.astype(np.float64), spk_a)
     for idx, (rad, span) in enumerate(zip(arc_radii, arc_spans)):
         a_clamped = np.clip(ang, 0.0, span)
         ax = 0.47 + rad * np.cos(a_clamped)
@@ -181,10 +176,10 @@ def _draw_speaker(x, y, cx, cy, k, level, muted):
         arc_d = np.hypot(ux - ax, uy - ay) - 0.036
         arc_a = logo._aa(arc_d, px)
         if idx < n_arcs:
-            out_rgb, out_a = _over(out_rgb, out_a, EMERALD_HI, arc_a * 0.96)
+            out_rgb, out_a = _over(out_rgb, out_a, EMERALD_HI.astype(np.float64), arc_a * 0.96)
         else:
-            out_rgb, out_a = _over(out_rgb, out_a, SPEAKER_COL, arc_a * 0.20)
-    return out_rgb, out_a
+            out_rgb, out_a = _over(out_rgb, out_a, SPEAKER_COL.astype(np.float64), arc_a * 0.20)
+    return out_rgb.astype(np.float32), out_a.astype(np.float32)
 
 
 def _status_accent(text):
@@ -218,70 +213,91 @@ def render_osd(text, bar, scale=1.0, muted=False, text_mask=None, text_width=Non
         tl, tr, tr_r = lay["track_l"], lay["track_r"], lay["track_r_px"]
         span = max(tr - tl, 1.0)
 
-        # Soft ambient glow inside the dark glass card (emerald when active, warm amber when muted)
         if muted:
-            glow_r = np.hypot((x - lay["icon_cx"]) / (55.0 * k), (y - cy) / (34.0 * k))
-            dst_rgb, dst_a = _over(dst_rgb, dst_a, AMBER_GLOW, card_mask * 0.10 * np.exp(-(glow_r ** 2)))
-        else:
+            # Tight amber glow around the muted speaker icon
+            gx0 = max(0, int(lay["icon_cx"] - 64.0 * k))
+            gx1 = min(w, int(lay["icon_cx"] + 64.0 * k))
+            gy0 = max(0, pad)
+            gy1 = min(h, pad + card_h)
+            gr = np.hypot((x[gy0:gy1, gx0:gx1] - lay["icon_cx"]) / (55.0 * k),
+                          (y[gy0:gy1, gx0:gx1] - cy) / (34.0 * k))
+            ga = card_mask[gy0:gy1, gx0:gx1] * np.float32(0.10) * np.exp(-(gr * gr))
+            dst_rgb[gy0:gy1, gx0:gx1], dst_a[gy0:gy1, gx0:gx1] = _over(
+                dst_rgb[gy0:gy1, gx0:gx1], dst_a[gy0:gy1, gx0:gx1], AMBER_GLOW, ga
+            )
+        elif level > 0.002:
+            # Evaluate active emerald bar + soft bloom ONLY inside the tight track ROI
+            margin = 20.0 * k
+            rx0 = max(0, int(tl - margin))
+            rx1 = min(w, int(tr + margin))
+            ry0 = max(0, int(cy - margin))
+            ry1 = min(h, int(cy + margin))
+            rx, ry = x[ry0:ry1, rx0:rx1], y[ry0:ry1, rx0:rx1]
+            rcm = card_mask[ry0:ry1, rx0:rx1]
+            rtsd = track_sd[ry0:ry1, rx0:rx1]
+
             tip_x = tl + level * span
-            glow_cx = tl + max(0.25, level) * span * 0.55
-            glow_r = np.hypot((x - glow_cx) / (95.0 * k), (y - cy) / (36.0 * k))
-            ambient = 0.08 + 0.07 * level
-            dst_rgb, dst_a = _over(dst_rgb, dst_a, EMERALD_GLOW, card_mask * ambient * np.exp(-(glow_r ** 2)))
+            fill_end = tl + tr_r + level * max(span - 2.0 * tr_r, 0.0)
+            if level * span < 2.0 * tr_r:
+                fill_sd = np.maximum(rtsd, rx - tip_x)
+            else:
+                fill_sd = np.maximum(rtsd, _sd_capsule(rx, ry, tl + tr_r, fill_end, cy, tr_r))
+            fill_a = logo._aa(fill_sd, 1.0)
 
-            if level > 0.002:
-                # Active emerald capsule fill clipped cleanly inside the rounded track
-                fill_end = tl + tr_r + level * max(span - 2.0 * tr_r, 0.0)
-                if level * span < 2.0 * tr_r:
-                    fill_sd = np.maximum(track_sd, x - (tl + level * span))
-                else:
-                    fill_sd = np.maximum(track_sd, _sd_capsule(x, y, tl + tr_r, fill_end, cy, tr_r))
-                fill_a = logo._aa(fill_sd, 1.0)
+            bar_bloom = np.exp(-((np.maximum(fill_sd, 0.0) / max(9.5 * k, 1.0)) ** 1.8)) * np.float32(0.25)
+            tip_bloom = np.exp(-(((rx - tip_x) ** 2 + (ry - cy) ** 2) / max((15.0 * k) ** 2, 1.0))) * np.float32(0.22)
+            r_rgb, r_a = _over(dst_rgb[ry0:ry1, rx0:rx1], dst_a[ry0:ry1, rx0:rx1],
+                               EMERALD_GLOW, rcm * (bar_bloom + tip_bloom))
 
-                # Soft luminous emerald bloom around the active bar & tip
-                bar_bloom = np.exp(-((np.maximum(fill_sd, 0.0) / max(9.0 * k, 1.0)) ** 1.8)) * 0.24
-                tip_bloom = np.exp(-(((x - tip_x) ** 2 + (y - cy) ** 2) / max((14.0 * k) ** 2, 1.0))) * 0.20
-                dst_rgb, dst_a = _over(dst_rgb, dst_a, EMERALD_GLOW, card_mask * (bar_bloom + tip_bloom))
+            t_x = np.clip((rx - tl) / max(level * span, 1.0), 0.0, 1.0)[..., None]
+            grad = np.where(
+                t_x < 0.65,
+                EMERALD_LO + (EMERALD_MID - EMERALD_LO) * (t_x / np.float32(0.65)),
+                EMERALD_MID + (EMERALD_HI - EMERALD_MID) * ((t_x - np.float32(0.65)) / np.float32(0.35)),
+            )
+            t_bar_y = np.clip((ry - (cy - tr_r)) / max(2.0 * tr_r, 1.0), 0.0, 1.0)
+            gloss = (np.clip(1.0 - t_bar_y * 2.2, 0.0, 1.0) ** 1.6 * np.float32(0.26))[..., None]
+            fill_rgb = grad * (1.0 - gloss) + np.float32(255.0) * gloss
+            dst_rgb[ry0:ry1, rx0:rx1], dst_a[ry0:ry1, rx0:rx1] = _over(r_rgb, r_a, fill_rgb, fill_a)
 
-                # Rich horizontal emerald gradient + glossy upper sheen
-                t_x = np.clip((x - tl) / max(level * span, 1.0), 0.0, 1.0)
-                grad = np.where(
-                    t_x[..., None] < 0.65,
-                    EMERALD_LO + (EMERALD_MID - EMERALD_LO) * (t_x[..., None] / 0.65),
-                    EMERALD_MID + (EMERALD_HI - EMERALD_MID) * ((t_x[..., None] - 0.65) / 0.35),
-                )
-                t_bar_y = np.clip((y - (cy - tr_r)) / max(2.0 * tr_r, 1.0), 0.0, 1.0)
-                gloss = np.clip(1.0 - t_bar_y * 2.2, 0.0, 1.0) ** 1.6 * 0.26
-                fill_rgb = grad * (1.0 - gloss[..., None]) + 255.0 * gloss[..., None]
-                dst_rgb, dst_a = _over(dst_rgb, dst_a, fill_rgb, fill_a)
-
-        # Crisp speaker icon on the left (evaluated only inside its tight bounding box)
-        half = int(round(16.0 * k))
-        ix0, ix1 = max(0, int(round(lay["icon_cx"])) - half), min(w, int(round(lay["icon_cx"])) + half)
-        iy0, iy1 = max(0, int(round(cy)) - half), min(h, int(round(cy)) + half)
-        spk_rgb, spk_a = _draw_speaker(x[iy0:iy1, ix0:ix1], y[iy0:iy1, ix0:ix1], lay["icon_cx"], cy, k, level, muted)
+        # Cached speaker sprite composited in its tight box
+        n_arcs = 0 if (muted or level <= 0.01) else (1 if level <= 0.34 else (2 if level <= 0.68 else 3))
+        box = int(round(32.0 * k))
+        if box % 2:
+            box += 1
+        spk_rgb, spk_a = _speaker_sprite(box, scale_key, n_arcs, muted)
+        half = box // 2
+        ix0, iy0 = int(round(lay["icon_cx"])) - half, int(round(cy)) - half
+        ix1, iy1 = ix0 + box, iy0 + box
         a3 = spk_a[..., None]
         dst_rgb[iy0:iy1, ix0:ix1] = spk_rgb + dst_rgb[iy0:iy1, ix0:ix1] * (1.0 - a3)
         dst_a[iy0:iy1, ix0:ix1] = spk_a + dst_a[iy0:iy1, ix0:ix1] * (1.0 - spk_a)
     else:
-        # Status toast pill: glowing accent dot on the left
+        # Status toast pill: glowing accent dot on the left (tight ROI)
         accent = _status_accent(text)
         dot_x = lay["icon_cx"]
         dot_r = 4.6 * k
-        dot_d = np.hypot(x - dot_x, y - cy) - dot_r
-        # Soft ambient halo around dot
-        halo = np.exp(-((np.maximum(dot_d, 0.0) / max(11.0 * k, 1.0)) ** 1.7)) * 0.32
-        dst_rgb, dst_a = _over(dst_rgb, dst_a, accent, card_mask * halo)
-        # Glossy dot
+        margin = int(round(18.0 * k))
+        dx0, dx1 = max(0, int(dot_x) - margin), min(w, int(dot_x) + margin)
+        dy0, dy1 = max(0, int(cy) - margin), min(h, int(cy) + margin)
+        dx, dy = x[dy0:dy1, dx0:dx1], y[dy0:dy1, dx0:dx1]
+        dot_d = np.hypot(dx - dot_x, dy - cy) - dot_r
+        halo = np.exp(-((np.maximum(dot_d, 0.0) / max(11.0 * k, 1.0)) ** 1.7)) * np.float32(0.32)
+        d_rgb, d_a = _over(dst_rgb[dy0:dy1, dx0:dx1], dst_a[dy0:dy1, dx0:dx1],
+                           accent, card_mask[dy0:dy1, dx0:dx1] * halo)
         dot_a = logo._aa(dot_d, 1.0)
-        dot_hi = np.clip(1.0 - np.hypot(x - (dot_x - 1.2 * k), y - (cy - 1.4 * k)) / max(dot_r * 1.4, 1.0), 0.0, 1.0)
-        dot_rgb = accent * (1.0 - 0.35 * dot_hi[..., None]) + 255.0 * (0.35 * dot_hi[..., None])
-        dst_rgb, dst_a = _over(dst_rgb, dst_a, dot_rgb, dot_a)
+        dot_hi = np.clip(1.0 - np.hypot(dx - (dot_x - 1.2 * k), dy - (cy - 1.4 * k)) / max(dot_r * 1.4, 1.0), 0.0, 1.0)
+        dot_rgb = accent * (1.0 - np.float32(0.35) * dot_hi[..., None]) + np.float32(255.0) * (np.float32(0.35) * dot_hi[..., None])
+        dst_rgb[dy0:dy1, dx0:dx1], dst_a[dy0:dy1, dx0:dx1] = _over(d_rgb, d_a, dot_rgb, dot_a)
 
-    # Composite crisp anti-aliased text mask if supplied
+    # Composite crisp anti-aliased text mask only inside text_rect
     if text_mask is not None:
+        l, t, r, b = lay["text_rect"]
+        l, t, r, b = max(0, l), max(0, t), min(w, r), min(h, b)
         t_col = AMBER if (has_bar and muted) else TEXT_COL
-        dst_rgb, dst_a = _over(dst_rgb, dst_a, t_col, np.clip(text_mask, 0.0, 1.0))
+        dst_rgb[t:b, l:r], dst_a[t:b, l:r] = _over(
+            dst_rgb[t:b, l:r], dst_a[t:b, l:r], t_col, np.clip(text_mask[t:b, l:r], 0.0, 1.0)
+        )
 
     # Convert premultiplied RGB + A -> premultiplied BGRA uint8 for Win32 UpdateLayeredWindow
     bgra = np.empty((h, w, 4), dtype=np.uint8)

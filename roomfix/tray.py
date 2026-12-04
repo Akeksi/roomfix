@@ -283,6 +283,7 @@ class Tray:
         self.osd_text, self.osd_bar = "", None
         self._osd_label, self._osd_muted, self._osd_shown_bar = "", False, None
         self._osd_phase, self._osd_t0, self._osd_alpha = "hidden", 0.0, 0.0
+        self._osd_last_show, self._osd_last_icon, self._osd_timer_on = 0.0, 0.0, False
         self._osd_surf = self._osd_mask_key = self._osd_mask = self._osd_rendered = None
         self.icons, self.shown, self.hot = {}, None, False
         self.source_seen = self.sup.status().get("source")
@@ -318,7 +319,8 @@ class Tray:
             elif msg == WM_HOTKEY and wparam in KEYS:
                 steps = KEYS[wparam][2]
                 self._act(self.sup.set_mute if steps is None
-                          else lambda: self.sup.set_volume(delta=steps * self.sup.status()["step_db"]))
+                          else lambda: self.sup.set_volume(delta=steps * self.sup.status()["step_db"]),
+                          fast=steps is not None)
             elif msg == WM_OSD:
                 err, self._osd_error = self._osd_error, None
                 if err:
@@ -390,10 +392,13 @@ class Tray:
         else:
             self._icon()
 
-    def _act(self, action, show=True):
+    def _act(self, action, show=True, fast=False):
         """Do something the user asked for, and show the new state."""
         action()
-        self._refresh()
+        now = time.monotonic()
+        if not fast or now - self._osd_last_icon >= 0.25:
+            self._osd_last_icon = now
+            self._refresh()
         if show:
             status = self.sup.status()
             if status.get("source") != self.source_seen:  # switched: say to what
@@ -599,28 +604,41 @@ class Tray:
         self.osd_text, self.osd_bar = text, bar
         self._osd_muted = bar is not None and text.startswith("Muted")
         self._osd_label = "Muted" if self._osd_muted else text
+        now = time.monotonic()
+        rapid = (now - self._osd_last_show) < 0.16
+        self._osd_last_show = now
         if bar is None:
             self._osd_shown_bar = None
-        elif self._osd_shown_bar is None or self._osd_phase == "hidden":
+        elif self._osd_shown_bar is None or self._osd_phase == "hidden" or rapid:
+            # Immediate 1:1 tracking while holding a volume key; smooth glide on single taps
             self._osd_shown_bar = float(bar)
-        now = time.monotonic()
+
         if self._osd_phase == "hidden":
             self._osd_phase, self._osd_t0, self._osd_alpha = "in", now, 0.0
         elif self._osd_phase == "out":
-            # Resume fading in smoothly from the current opacity
             self._osd_phase = "in"
             self._osd_t0 = now - self._osd_alpha * 0.14
+        elif self._osd_phase == "in":
+            # Advance fade-in even if WM_TIMER is starved during continuous key auto-repeat
+            t = min(1.0, (now - self._osd_t0) / 0.14)
+            self._osd_alpha = 1.0 - (1.0 - t) ** 3
+            if t >= 1.0:
+                self._osd_phase, self._osd_t0, self._osd_alpha = "hold", now, 1.0
         elif self._osd_phase == "hold":
             self._osd_t0 = now
-        self._osd_present(max(self._osd_alpha, 0.08), (1.0 - self._osd_alpha) * 7.0 * self.scale)
-        self.u.SetTimer(self.hwnd, 2, 16, None)
+            self._osd_alpha = 1.0
+
+        self._osd_present(max(self._osd_alpha, 0.12), (1.0 - self._osd_alpha) * 7.0 * self.scale)
+        if not self._osd_timer_on:
+            self._osd_timer_on = True
+            self.u.SetTimer(self.hwnd, 2, 16, None)
 
     def _osd_tick(self):
         now = time.monotonic()
         # Smoothly glide the volume bar toward the target level
         if self.osd_bar is not None and self._osd_shown_bar is not None:
             diff = self.osd_bar - self._osd_shown_bar
-            self._osd_shown_bar = self.osd_bar if abs(diff) < 0.002 else self._osd_shown_bar + diff * 0.34
+            self._osd_shown_bar = self.osd_bar if abs(diff) < 0.002 else self._osd_shown_bar + diff * 0.38
 
         if self._osd_phase == "in":
             t = min(1.0, (now - self._osd_t0) / 0.14)
@@ -638,10 +656,11 @@ class Tray:
             eased = 1.0 - t * t * (3.0 - 2.0 * t)
             self._osd_alpha = eased
             if t >= 1.0:
-                self._osd_phase, self._osd_alpha = "hidden", 0.0
+                self._osd_phase, self._osd_alpha, self._osd_timer_on = "hidden", 0.0, False
                 self.u.KillTimer(self.hwnd, 2)
                 self.u.ShowWindow(self.osd, 0)
             else:
                 self._osd_present(eased, (1.0 - eased) * 4.0 * self.scale)
         else:
+            self._osd_timer_on = False
             self.u.KillTimer(self.hwnd, 2)
