@@ -741,6 +741,8 @@ def main():
     try:
         if request("/api/status") is not None:
             return
+        # Clean up any orphaned roomfix-owned CamillaDSP left by a crashed/killed supervisor
+        engine._terminate_own_camilla()
         corrections.ensure()  # the correction applied before there was a history: a preset
         sup = Supervisor(files, tv_app=engine._tv_app_files())
         icon = None

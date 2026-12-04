@@ -345,12 +345,10 @@ def camilla_running():
     return bool(handles)
 
 
-def camilla_stop():
-    """Stop the supervisor and every engine started from roomfix's own copy of CamillaDSP."""
+def _terminate_own_camilla():
+    """Terminate any running CamillaDSP processes started from roomfix's own copy."""
     if not WINDOWS:
         return
-    from . import supervisor
-    supervisor.stop()  # first: it would start the engines again
     k32, handles = _own_processes(0x0001 | 0x00100000)  # PROCESS_TERMINATE | SYNCHRONIZE
     for handle in handles:
         k32.TerminateProcess(handle, 1)
@@ -358,6 +356,15 @@ def camilla_stop():
         k32.CloseHandle(handle)
     if handles:
         time.sleep(0.5)  # let Windows release the audio device
+
+
+def camilla_stop():
+    """Stop the supervisor and every engine started from roomfix's own copy of CamillaDSP."""
+    if not WINDOWS:
+        return
+    from . import supervisor
+    supervisor.stop()  # first: it would start the engines again
+    _terminate_own_camilla()
 
 
 def quit_all():
