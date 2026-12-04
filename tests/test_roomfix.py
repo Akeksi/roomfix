@@ -540,6 +540,35 @@ def test_demo_and_normal_instance_do_not_share_a_port(tmp_path, monkeypatch):
     first.server_close()
 
 
+def test_instance_lock_and_page_quit(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    from roomfix.server import App, serve, stop_page
+
+    # OS-level lock prevents a second instance of the same kind, while allowing another kind
+    first = config.instance_lock("page")
+    assert first is not None
+    assert config.instance_lock("page") is None
+    other = config.instance_lock("engine")
+    assert other is not None
+    other.close()
+    first.close()
+    reacquired = config.instance_lock("page")
+    assert reacquired is not None
+    reacquired.close()
+
+    # stop_page() shuts down a running web UI server via POST /api/quit
+    srv = serve(App(demo=False), 0)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert stop_page(default=port) is True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    finally:
+        srv.server_close()
+
+
 def test_system_audio_source_is_preselected():
     inputs = [{"name": "Mikrofoni (Umik-1  Gain: 18dB  )"}, {"name": "CABLE Output (VB-Audio Virtual Cable)"}]
     assert config.guess_capture(inputs) == "CABLE Output (VB-Audio Virtual Cable)"

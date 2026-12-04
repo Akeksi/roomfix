@@ -465,6 +465,10 @@ def make_handler(app):
                     app.delete_correction(body.get("id"))
                 elif self.path == "/api/update-check":
                     return self._send(200, {"ok": True, **check_update()})
+                elif self.path == "/api/quit":
+                    self._send(200, {"ok": True})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    return
                 else:
                     return self._send(404, {"error": "not found"})
                 self._send(200, {"ok": True, "message": message, "state": app.state()})
@@ -498,6 +502,34 @@ def _running(port):
             return bool(json.loads(r.read())["demo"])
     except Exception:
         return None
+
+
+def find_running(demo=False, default=8137, timeout=0.0):
+    """Find an already-running roomfix page of the same kind (`demo` or normal).
+    Polls up to `timeout` seconds while a newly launched instance is still starting."""
+    end = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        for p in range(default, default + 20):
+            if _running(p) == demo:
+                return f"http://127.0.0.1:{p}/"
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.1)
+
+
+def stop_page(default=8137):
+    """Ask a running normal roomfix web UI server to shut down cleanly."""
+    import urllib.request
+    url = find_running(demo=False, default=default)
+    if not url:
+        return False
+    req = urllib.request.Request(f"{url}api/quit", data=b"{}",
+                                 headers={"Content-Type": "application/json", "X-Roomfix": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=1.5):
+            return True
+    except Exception:
+        return False
 
 
 def open_server(app, port=None, default=8137):

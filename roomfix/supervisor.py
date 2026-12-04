@@ -733,9 +733,14 @@ def main():
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     files = engine._yamls()
-    if request("/api/status") is not None or not files:
-        return  # already running, or no correction has been applied
+    if not files:
+        return  # no correction has been applied
+    engine_lock = config.instance_lock("engine")
+    if engine_lock is None:
+        return  # another supervisor is already starting or running
     try:
+        if request("/api/status") is not None:
+            return
         corrections.ensure()  # the correction applied before there was a history: a preset
         sup = Supervisor(files, tv_app=engine._tv_app_files())
         icon = None
@@ -751,6 +756,8 @@ def main():
     except Exception:
         log.exception("supervisor failed")
         raise
+    finally:
+        engine_lock.close()
 
 
 # ---- talking to the background process ------------------------------------

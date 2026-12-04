@@ -7,11 +7,12 @@ import os
 import struct
 import subprocess
 import threading
+import time
 import zlib
 
 import numpy as np
 
-from . import __version__, config, corrections
+from . import __version__, config, corrections, osd
 
 log = logging.getLogger("roomfix.engine")
 COLORS = {"on": (62, 206, 150), "muted": (245, 172, 54), "waiting": (240, 92, 92), "off": (192, 198, 204)}
@@ -148,9 +149,14 @@ def _win32():
                     ("info", w.WCHAR * 256), ("version", w.UINT), ("info_title", w.WCHAR * 64),
                     ("info_flags", w.DWORD), ("guid", ctypes.c_byte * 16), ("balloon_icon", w.HICON)]
 
-    class Paint(ctypes.Structure):
-        _fields_ = [("hdc", w.HDC), ("erase", w.BOOL), ("rect", w.RECT), ("restore", w.BOOL), ("update", w.BOOL),
-                    ("reserved", ctypes.c_byte * 32)]
+    class BitmapInfoHeader(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("width", w.LONG), ("height", w.LONG), ("planes", w.WORD),
+                    ("bit_count", w.WORD), ("compression", w.DWORD), ("size_image", w.DWORD),
+                    ("x_ppm", w.LONG), ("y_ppm", w.LONG), ("clr_used", w.DWORD), ("clr_important", w.DWORD)]
+
+    class BlendFunction(ctypes.Structure):
+        _fields_ = [("op", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                    ("alpha", ctypes.c_ubyte), ("format", ctypes.c_ubyte)]
 
     def sig(lib, name, res, *args):
         fn = getattr(lib, name)
@@ -186,25 +192,26 @@ def _win32():
     sig(u, "GetCursorPos", w.BOOL, P(w.POINT))
     sig(u, "SetWindowPos", w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT)
     sig(u, "ShowWindow", w.BOOL, w.HWND, ctypes.c_int)
-    sig(u, "InvalidateRect", w.BOOL, w.HWND, w.LPVOID, w.BOOL)
-    sig(u, "SetLayeredWindowAttributes", w.BOOL, w.HWND, w.DWORD, ctypes.c_ubyte, w.DWORD)
-    sig(u, "BeginPaint", w.HDC, w.HWND, P(Paint))
-    sig(u, "EndPaint", w.BOOL, w.HWND, P(Paint))
-    sig(u, "FillRect", ctypes.c_int, w.HDC, P(w.RECT), w.HBRUSH)
+    sig(u, "GetDC", w.HDC, w.HWND)
+    sig(u, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
+    sig(u, "UpdateLayeredWindow", w.BOOL, w.HWND, w.HDC, P(w.POINT), P(w.SIZE), w.HDC, P(w.POINT),
+        w.DWORD, P(BlendFunction), w.DWORD)
     sig(u, "DrawTextW", ctypes.c_int, w.HDC, w.LPCWSTR, ctypes.c_int, P(w.RECT), w.UINT)
     sig(u, "GetDpiForSystem", w.UINT)
     try:  # Windows 10 1703 and later
         sig(u, "SetProcessDpiAwarenessContext", w.BOOL, w.HANDLE)
     except AttributeError:
         pass
-    sig(g, "CreateSolidBrush", w.HBRUSH, w.DWORD)
+    sig(g, "CreateCompatibleDC", w.HDC, w.HDC)
+    sig(g, "DeleteDC", w.BOOL, w.HDC)
+    sig(g, "CreateDIBSection", w.HBITMAP, w.HDC, P(BitmapInfoHeader), w.UINT, P(ctypes.c_void_p), w.HANDLE, w.DWORD)
     sig(g, "DeleteObject", w.BOOL, w.HANDLE)
     sig(g, "SelectObject", w.HANDLE, w.HDC, w.HANDLE)
     sig(g, "SetTextColor", w.DWORD, w.HDC, w.DWORD)
     sig(g, "SetBkMode", ctypes.c_int, w.HDC, ctypes.c_int)
     sig(g, "CreateFontW", w.HANDLE, *([ctypes.c_int] * 5), *([w.DWORD] * 8), w.LPCWSTR)
     sig(s, "Shell_NotifyIconW", w.BOOL, w.DWORD, P(IconData))
-    return u, s, g, k, w, proc, WndClass, IconData, Paint
+    return u, s, g, k, w, proc, WndClass, IconData, BitmapInfoHeader, BlendFunction
 
 
 def _sharp(u):
@@ -257,7 +264,8 @@ class Tray:
 
     # ---- window thread -----------------------------------------------------
     def _run(self):
-        (self.u, self.s, self.g, k, w, proc, WndClass, self.IconData, self.Paint) = _win32()
+        (self.u, self.s, self.g, k, w, proc, WndClass, self.IconData,
+         self.BitmapInfoHeader, self.BlendFunction) = _win32()
         u, self.w = self.u, w
         _sharp(u)
         self.instance = k.GetModuleHandleW(None)
@@ -266,13 +274,16 @@ class Tray:
             cls = WndClass(proc=self.proc, instance=self.instance, name=name)
             u.RegisterClassW(ctypes.byref(cls))
         self.hwnd = u.CreateWindowExW(0, "roomfix-tray", "roomfix", 0, 0, 0, 0, 0, None, None, self.instance, None)
-        # the volume display: on top, never takes the focus, clicks pass through it
+        # the volume display: layered per-pixel alpha, topmost, never takes focus, clicks pass through
         self.scale = (u.GetDpiForSystem() or 96) / 96
         self.osd = u.CreateWindowExW(0x08000000 | 0x80000 | 0x80 | 0x20 | 0x8, "roomfix-osd", "", 0x80000000,
                                      0, 0, 10, 10, None, None, self.instance, None)
-        u.SetLayeredWindowAttributes(self.osd, 0, 235, 2)
-        self.font = self.g.CreateFontW(int(-20 * self.scale), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+        # ANTIALIASED_QUALITY (4): pure grayscale AA so luminance is exact alpha on a black DIB
+        self.font = self.g.CreateFontW(int(-16.5 * self.scale), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
         self.osd_text, self.osd_bar = "", None
+        self._osd_label, self._osd_muted, self._osd_shown_bar = "", False, None
+        self._osd_phase, self._osd_t0, self._osd_alpha = "hidden", 0.0, 0.0
+        self._osd_surf = self._osd_mask_key = self._osd_mask = self._osd_rendered = None
         self.icons, self.shown, self.hot = {}, None, False
         self.source_seen = self.sup.status().get("source")
         self.switch_seen = self.sup.switched
@@ -285,6 +296,7 @@ class Tray:
         while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             u.TranslateMessage(ctypes.byref(msg))
             u.DispatchMessageW(ctypes.byref(msg))
+        self._osd_free_surface()
         if self.font:
             self.g.DeleteObject(self.font)
             self.font = None
@@ -300,8 +312,7 @@ class Tray:
     def _message(self, hwnd, msg, wparam, lparam):
         try:
             if hwnd == self.osd:
-                if msg == WM_PAINT:
-                    return self._paint()
+                return self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
             elif msg == WM_ICON and lparam in (WM_LBUTTONUP, WM_RBUTTONUP):
                 self._menu()
             elif msg == WM_HOTKEY and wparam in KEYS:
@@ -318,13 +329,13 @@ class Tray:
             elif msg == WM_TIMER and wparam == 1:
                 self._refresh()
             elif msg == WM_TIMER and wparam == 2:
-                self.u.KillTimer(hwnd, 2)
-                self.u.ShowWindow(self.osd, 0)
+                self._osd_tick()
             elif msg == self.taskbar_created:  # Explorer restarted: the icon is gone
                 self.shown = None
                 self._icon(add=True)
                 self._refresh()
             elif msg == WM_CLOSE:
+                self.u.KillTimer(hwnd, 2)
                 self._keys(False)
                 self.s.Shell_NotifyIconW(2, ctypes.byref(self._data()))
                 self.u.DestroyWindow(self.osd)
@@ -460,7 +471,7 @@ class Tray:
         u.AppendMenuW(top, MF_SEPARATOR, 0, None)
         item(top, "Open log folder", lambda: os.startfile(config.data_dir()))
         item(top, f"Version {__version__}")
-        item(top, "Stop correction and close", self.sup.quit.set)
+        item(top, "Stop correction and close", self._quit)
         point = self.w.POINT()
         u.GetCursorPos(ctypes.byref(point))
         u.SetForegroundWindow(self.hwnd)  # or the menu stays open when clicking elsewhere
@@ -482,6 +493,12 @@ class Tray:
             return self._show("Could not update startup", None)
         self._show("Starts with Windows" if cfg["autostart"] else "Won't start with Windows", None)
 
+    def _quit(self):
+        """Stop the correction, close the tray icon, and shut down any background roomfix page."""
+        self.sup.quit.set()
+        from . import server
+        threading.Thread(target=server.stop_page, daemon=True).start()
+
     @staticmethod
     def _open_page():
         """Open the roomfix page: starts roomfix, which points to a running one if there is."""
@@ -490,36 +507,141 @@ class Tray:
                          stderr=subprocess.DEVNULL, creationflags=0x08000000, close_fds=True)  # no window
 
     # ---- on-screen display ---------------------------------------------------
+    def _osd_free_surface(self):
+        if self._osd_surf:
+            _, _, hdc, hbmp, old_bmp, _ = self._osd_surf
+            self.g.SelectObject(hdc, old_bmp)
+            self.g.DeleteObject(hbmp)
+            self.g.DeleteDC(hdc)
+            self._osd_surf = None
+
+    def _osd_surface(self, width, height):
+        """Return a reusable top-down 32-bit BGRA DIB section `(w, h, hdc, hbmp, old, ptr)`."""
+        if self._osd_surf and self._osd_surf[0] == width and self._osd_surf[1] == height:
+            return self._osd_surf
+        self._osd_free_surface()
+        screen = self.u.GetDC(None)
+        hdc = self.g.CreateCompatibleDC(screen)
+        self.u.ReleaseDC(None, screen)
+        bmi = self.BitmapInfoHeader(size=ctypes.sizeof(self.BitmapInfoHeader),
+                                    width=width, height=-height, planes=1, bit_count=32, compression=0)
+        bits = ctypes.c_void_p()
+        hbmp = self.g.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        old_bmp = self.g.SelectObject(hdc, hbmp)
+        self._osd_surf = (width, height, hdc, hbmp, old_bmp, bits.value)
+        return self._osd_surf
+
+    def _osd_text_mask(self, label, lay):
+        """Render `label` with grayscale GDI anti-aliasing into a float mask `[h, w]` in `[0, 1]`."""
+        w, h = lay["w"], lay["h"]
+        key = (label, w, h, lay["has_bar"])
+        if self._osd_mask_key == key and self._osd_mask is not None:
+            return self._osd_mask
+        _, _, hdc, _, _, ptr = self._osd_surface(w, h)
+        buf = np.ctypeslib.as_array((ctypes.c_ubyte * (h * w * 4)).from_address(ptr)).reshape(h, w, 4)
+        buf.fill(0)
+        old = self.g.SelectObject(hdc, self.font)
+        self.g.SetBkMode(hdc, 1)
+        self.g.SetTextColor(hdc, 0xFFFFFF)
+        l, t, r, b = lay["text_rect"]
+        # DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS, right-aligned for volume readout, left for toast
+        flags = 0x4 | 0x20 | 0x8000 | (0x2 if lay["has_bar"] else 0x0)
+        self.u.DrawTextW(hdc, label, -1, ctypes.byref(self.w.RECT(l, t, r, b)), flags)
+        self.g.SelectObject(hdc, old)
+        mask = buf[..., 1].astype(np.float32) * (1.0 / 255.0)
+        self._osd_mask_key, self._osd_mask = key, mask
+        return mask
+
+    def _osd_measure_text(self, label):
+        """Measure pixel width of `label` in the OSD font via `DrawTextW(DT_CALCRECT)`."""
+        screen = self.u.GetDC(None)
+        hdc = self.g.CreateCompatibleDC(screen)
+        self.u.ReleaseDC(None, screen)
+        old = self.g.SelectObject(hdc, self.font)
+        rect = self.w.RECT(0, 0, 0, 0)
+        self.u.DrawTextW(hdc, label, -1, ctypes.byref(rect), 0x400 | 0x20)  # DT_CALCRECT | DT_SINGLELINE
+        self.g.SelectObject(hdc, old)
+        self.g.DeleteDC(hdc)
+        return rect.right - rect.left
+
+    def _osd_present(self, alpha, y_offset):
+        """Composite (only when content changed) and push to DWM via `UpdateLayeredWindow`."""
+        has_bar = self._osd_shown_bar is not None
+        tw = None if has_bar else self._osd_measure_text(self._osd_label)
+        lay = osd.layout(self._osd_label, has_bar, self.scale, text_width=tw)
+        w, h = lay["w"], lay["h"]
+        bar_key = None if not has_bar else round(self._osd_shown_bar, 4)
+        render_key = (self._osd_label, bar_key, self._osd_muted, w, h)
+        if self._osd_rendered != render_key:
+            mask = self._osd_text_mask(self._osd_label, lay)
+            bgra = osd.render_osd(self._osd_label, self._osd_shown_bar, scale=self.scale,
+                                  muted=self._osd_muted, text_mask=mask, text_width=tw)
+            _, _, hdc, _, _, ptr = self._osd_surface(w, h)
+            ctypes.memmove(ptr, bgra.ctypes.data, bgra.nbytes)
+            self._osd_rendered = render_key
+        else:
+            _, _, hdc, _, _, _ = self._osd_surface(w, h)
+
+        x = (self.u.GetSystemMetrics(0) - w) // 2
+        base_y = self.u.GetSystemMetrics(1) - lay["card_h"] - lay["pad"] - int(round(92 * self.scale))
+        y = int(round(base_y + y_offset))
+        pt_dst = self.w.POINT(x, y)
+        pt_src = self.w.POINT(0, 0)
+        sz = self.w.SIZE(w, h)
+        blend = self.BlendFunction(op=0, flags=0, alpha=int(round(max(0.0, min(1.0, alpha)) * 255)), format=1)
+        screen = self.u.GetDC(None)
+        self.u.UpdateLayeredWindow(self.osd, screen, ctypes.byref(pt_dst), ctypes.byref(sz),
+                                   hdc, ctypes.byref(pt_src), 0, ctypes.byref(blend), 2)
+        self.u.ReleaseDC(None, screen)
+        self.u.SetWindowPos(self.osd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40)  # topmost, shown, no activate
+
     def _show(self, text, bar):
-        u, k = self.u, self.scale
         self.osd_text, self.osd_bar = text, bar
-        width, height = int(320 * k), int(84 * k)
-        x, y = (u.GetSystemMetrics(0) - width) // 2, u.GetSystemMetrics(1) - height - int(110 * k)
-        u.SetWindowPos(self.osd, -1, x, y, width, height, 0x10 | 0x40)  # topmost, shown, not activated
-        u.InvalidateRect(self.osd, None, True)
-        u.SetTimer(self.hwnd, 2, 1500, None)
+        self._osd_muted = bar is not None and text.startswith("Muted")
+        self._osd_label = "Muted" if self._osd_muted else text
+        if bar is None:
+            self._osd_shown_bar = None
+        elif self._osd_shown_bar is None or self._osd_phase == "hidden":
+            self._osd_shown_bar = float(bar)
+        now = time.monotonic()
+        if self._osd_phase == "hidden":
+            self._osd_phase, self._osd_t0, self._osd_alpha = "in", now, 0.0
+        elif self._osd_phase == "out":
+            # Resume fading in smoothly from the current opacity
+            self._osd_phase = "in"
+            self._osd_t0 = now - self._osd_alpha * 0.14
+        elif self._osd_phase == "hold":
+            self._osd_t0 = now
+        self._osd_present(max(self._osd_alpha, 0.08), (1.0 - self._osd_alpha) * 7.0 * self.scale)
+        self.u.SetTimer(self.hwnd, 2, 16, None)
 
-    def _paint(self):
-        u, g, k = self.u, self.g, self.scale
-        paint = self.Paint()
-        dc = u.BeginPaint(self.osd, ctypes.byref(paint))
-        width, height = int(320 * k), int(84 * k)
+    def _osd_tick(self):
+        now = time.monotonic()
+        # Smoothly glide the volume bar toward the target level
+        if self.osd_bar is not None and self._osd_shown_bar is not None:
+            diff = self.osd_bar - self._osd_shown_bar
+            self._osd_shown_bar = self.osd_bar if abs(diff) < 0.002 else self._osd_shown_bar + diff * 0.34
 
-        def fill(left, top, right, bottom, color):
-            brush = g.CreateSolidBrush(color)
-            u.FillRect(dc, ctypes.byref(self.w.RECT(int(left), int(top), int(right), int(bottom))), brush)
-            g.DeleteObject(brush)
-
-        fill(0, 0, width, height, 0x211E1B)  # colours are 0xBBGGRR
-        old = g.SelectObject(dc, self.font)
-        g.SetBkMode(dc, 1)
-        g.SetTextColor(dc, 0xF3F1EE)
-        area = self.w.RECT(0, int(12 * k), width, int((54 if self.osd_bar is not None else 72) * k))
-        u.DrawTextW(dc, self.osd_text, -1, ctypes.byref(area), 0x1 | 0x4 | 0x20 | 0x8000)  # centred, one line
-        g.SelectObject(dc, old)
-        if self.osd_bar is not None:
-            left, right, top = 28 * k, width - 28 * k, 60 * k
-            fill(left, top, right, top + 8 * k, 0x332E2A)
-            fill(left, top, left + (right - left) * self.osd_bar, top + 8 * k, 0x8CBE3C)
-        u.EndPaint(self.osd, ctypes.byref(paint))
-        return 0
+        if self._osd_phase == "in":
+            t = min(1.0, (now - self._osd_t0) / 0.14)
+            eased = 1.0 - (1.0 - t) ** 3
+            self._osd_alpha = eased
+            self._osd_present(eased, (1.0 - eased) * 7.0 * self.scale)
+            if t >= 1.0:
+                self._osd_phase, self._osd_t0 = "hold", now
+        elif self._osd_phase == "hold":
+            self._osd_present(1.0, 0.0)
+            if now - self._osd_t0 >= 1.45:
+                self._osd_phase, self._osd_t0 = "out", now
+        elif self._osd_phase == "out":
+            t = min(1.0, (now - self._osd_t0) / 0.24)
+            eased = 1.0 - t * t * (3.0 - 2.0 * t)
+            self._osd_alpha = eased
+            if t >= 1.0:
+                self._osd_phase, self._osd_alpha = "hidden", 0.0
+                self.u.KillTimer(self.hwnd, 2)
+                self.u.ShowWindow(self.osd, 0)
+            else:
+                self._osd_present(eased, (1.0 - eased) * 4.0 * self.scale)
+        else:
+            self.u.KillTimer(self.hwnd, 2)

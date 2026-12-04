@@ -1,5 +1,6 @@
 """Settings: defaults, storage and validation (the safety gate)."""
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -92,6 +93,58 @@ def write_text(path, text):
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+class _InstanceLock:
+    """OS-backed single-instance lock (released automatically if the process crashes)."""
+
+    def __init__(self, release):
+        self._release = release
+
+    def close(self):
+        if self._release is not None:
+            rel, self._release = self._release, None
+            try:
+                rel()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def instance_lock(kind):
+    """Acquire an OS-level single-instance lock for `kind` ("engine", "page", or "demo")
+    scoped to `data_dir()`. Returns a lock object, or `None` if another instance already holds it."""
+    digest = hashlib.sha256(str(data_dir().resolve()).lower().encode("utf-8")).hexdigest()[:16]
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, f"Local\\roomfix-{kind}-{digest}")
+        err = ctypes.get_last_error()
+        if not handle:
+            return None
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return None
+        return _InstanceLock(lambda: k32.CloseHandle(handle))
+    import fcntl
+    f = open(data_dir() / f".{kind}.lock", "a+", encoding="utf-8")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return _InstanceLock(f.close)
 
 
 def load():

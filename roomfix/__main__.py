@@ -61,33 +61,50 @@ def main():
     if windowless:
         _log_to_file()
 
-    from .server import App, open_server
-    if not args.demo and not args.from_tray:
-        from . import config, engine, supervisor
-        if config.load().get("backend") == "camilladsp" and engine._yamls():
-            engine.ensure_running()
+    from . import config
+    from .server import App, find_running, open_server
     kind = "roomfix demo" if args.demo else "roomfix"
+    page_lock = None
+    if args.port is None:
+        page_lock = config.instance_lock("demo" if args.demo else "page")
+        if page_lock is None:
+            url = find_running(demo=args.demo, timeout=5.0)
+            if url:
+                print(f"{kind} is already running at {url}")
+                if not args.no_browser:
+                    webbrowser.open(url)
+            else:
+                print(f"{kind} is already starting or running.")
+            return
     try:
-        app = App(demo=args.demo)
-        server, url = open_server(app, args.port)
-    except OSError:
-        print(f"Port {args.port} is in use by another program; choose another one with --port."
-              if args.port else "No free port found; choose one with --port.")
-        return
-    if server is None:
-        print(f"{kind} is already running at {url}")
+        if not args.demo and not args.from_tray:
+            from . import engine
+            if config.load().get("backend") == "camilladsp" and engine._yamls():
+                engine.ensure_running()
+        try:
+            app = App(demo=args.demo)
+            server, url = open_server(app, args.port)
+        except OSError:
+            print(f"Port {args.port} is in use by another program; choose another one with --port."
+                  if args.port else "No free port found; choose one with --port.")
+            return
+        if server is None:
+            print(f"{kind} is already running at {url}")
+            if not args.no_browser:
+                webbrowser.open(url)
+            return
+        print(f"{kind} {__version__} is running at {url}" + ("" if windowless else "  (Ctrl+C to quit)"))
         if not args.no_browser:
             webbrowser.open(url)
-        return
-    print(f"{kind} {__version__} is running at {url}" + ("" if windowless else "  (Ctrl+C to quit)"))
-    if not args.no_browser:
-        webbrowser.open(url)
-    if windowless:
-        threading.Thread(target=_close_when_idle, args=(server, app), daemon=True).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if windowless:
+            threading.Thread(target=_close_when_idle, args=(server, app), daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    finally:
+        if page_lock is not None:
+            page_lock.close()
 
 
 if __name__ == "__main__":

@@ -429,6 +429,28 @@ def test_tray_icon_tells_the_state(tmp_path, monkeypatch):
     assert ico[6 + 16 * (len(logo.ICO_SIZES) - 1)] == 0  # (256 is written as 0)
 
 
+def test_osd_renders_apple_pill_states():
+    import numpy as np
+    from roomfix import osd
+
+    vol = osd.render_osd("-18.0 dB", 0.72, scale=1.0, muted=False)
+    muted = osd.render_osd("Muted", 0.0, scale=1.0, muted=True)
+    toast = osd.render_osd("Source: TV App", None, scale=1.0)
+    for img in (vol, muted, toast):
+        assert img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 4
+        # Premultiplied alpha invariant required by Win32 UpdateLayeredWindow (AC_SRC_ALPHA)
+        assert np.all(img[..., :3] <= img[..., 3:4])
+        # Rounded pill leaves outer canvas corners fully transparent
+        assert img[0, 0, 3] == 0 and img[0, -1, 3] == 0
+        # Center of the translucent glass card is visibly opaque
+        assert img[img.shape[0] // 2, img.shape[1] // 2, 3] > 180
+    # Active volume bar contains luminous emerald green (G strongly exceeds R), distinct from muted
+    assert not np.array_equal(vol, muted)
+    assert int((vol[..., 1].astype(int) - vol[..., 2].astype(int)).max()) > 80
+    # Toast pill is shorter than the volume pill
+    assert toast.shape[0] < vol.shape[0]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the notification area is a Windows thing")
 def test_tray_icon_appears_and_goes_away(tmp_path, monkeypatch):
     import ctypes
