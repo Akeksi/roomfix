@@ -260,7 +260,8 @@ def test_headroom_uses_combined_transfer_function_not_positive_gain_sum():
     assert float(dsp.db(np.max(np.abs(h)))) <= -0.5 + 1e-6
 
 
-def test_archived_cece329d_regression_readonly():
+@pytest.mark.parametrize("target_mode", ["saved", "bounded", "flat"])
+def test_archived_cece329d_regression_readonly(target_mode):
     """Read-only regression test against archived cece329dfeb51774.npz when available."""
     appdata = os.environ.get("APPDATA")
     if not appdata:
@@ -287,6 +288,10 @@ def test_archived_cece329d_regression_readonly():
     if meta_match:
         corrections.restore_settings(cfg, meta_match["settings"])
     cfg["target"]["n_filters"] = 20
+    if target_mode != "saved":
+        cfg["target"].update(points=[], natural_hf=target_mode == "bounded")
+        if target_mode == "flat":
+            cfg["target"]["tilt"] = 0.0
 
     with np.load(meas_path) as data:
         meas = json.loads(str(data["meta"]))
@@ -295,6 +300,13 @@ def test_archived_cece329d_regression_readonly():
 
     res = design.design(cfg, meas, cal, None)
     f = np.asarray(res["freq"], float)
+    if target_mode == "bounded":
+        assert res["target_info"]["natural_hf_active"]
+    custom = res["target_info"]["custom_hf_active"]
+    if custom:
+        # 0.4.8 replaced the archived +8.97 dB curve with the natural response.
+        # The custom curve now takes precedence, even where boosts are limited.
+        np.testing.assert_allclose(res["target"], design.target_curve(f, cfg["target"]))
     f_dense = np.fft.rfftfreq(design.NFFT, 1.0 / res["fs"])
     f_dense = f_dense[f_dense >= 5.0]
     for si, spk in enumerate(res["speakers"]):
@@ -311,4 +323,11 @@ def test_archived_cece329d_regression_readonly():
         rng = (f >= c["range"][0]) & (f <= c["range"][1])
         for lo, hi, cap in ((40.0, 200.0, 2.2), (200.0, 1500.0, 1.0), (1500.0, 16000.0, 1.1)):
             sel = rng & (f >= lo) & (f <= hi)
+            if custom and lo == 1500.0:
+                # Require improvement against the actual target and check the same
+                # 1.1 dB fit budget against what the HF boost ceiling permits.
+                before = err - dsp.db(dsp.response(spk["eq"], res["fs"], f))
+                assert np.mean(err[sel] ** 2) < np.mean(before[sel] ** 2)
+                ceiling = design._hf_boost_ceiling(f, cfg["target"]["max_boost"])
+                err = err - np.minimum(before + ceiling, 0.0)
             assert float(np.sqrt(np.mean(err[sel] ** 2))) < cap
