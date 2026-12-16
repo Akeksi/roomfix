@@ -2,6 +2,7 @@
 //! Kalman PLL (`IAudioClock::GetPosition`), single shared capture stream, 128-tap Kaiser
 //! `AsyncSinc` resampling, 64-bit TDF-II DSP pipelines, and glitch-free atomic pipeline swaps.
 
+use crate::clock_watch::{Point, Reference, Reports, Watch};
 use crate::dsp::{Pipeline, VolumeRamp};
 
 // A smooth capture timeline can lead actual packet delivery. Reserve
@@ -441,6 +442,10 @@ impl InjectState {
 }
 
 struct CaptureShared {
+    reference: Reference,
+    stream: AtomicU64,
+    lag_bits: AtomicU64,
+    lag_qpc: AtomicU64,
     dual: bool,
     qpc_freq: u64,
     stream_snap: Mutex<Option<StreamClockSnap>>,
@@ -460,6 +465,10 @@ struct CaptureShared {
 impl CaptureShared {
     fn new(qpc_freq: u64, dual: bool) -> Self {
         Self {
+            reference: Reference::default(),
+            stream: AtomicU64::new(0),
+            lag_bits: AtomicU64::new(f64::NAN.to_bits()),
+            lag_qpc: AtomicU64::new(0),
             dual,
             qpc_freq,
             stream_snap: Mutex::new(None),
@@ -497,6 +506,8 @@ impl ClockSeed {
 }
 
 struct OutputSlot {
+    is_reference: bool,
+    reports: Reports,
     clock_seed: Option<ClockSeed>,
     seed_used: AtomicBool,
     startup_shift_bits: AtomicU64,
@@ -524,19 +535,20 @@ struct OutputSlot {
 
 impl OutputSlot {
     fn new(
-        device: String,
-        channels: usize,
-        exclusive: bool,
+        key: &OutputKey,
+        is_reference: bool,
         target_level: f64,
         in_ch: usize,
         initial_pipe: Pipeline,
         config: (String, Option<ClockSeed>),
     ) -> Self {
         Self {
-            device,
-            channels,
-            exclusive,
+            device: key.device.clone(),
+            channels: key.channels,
+            exclusive: key.exclusive,
+            is_reference,
             target_level,
+            reports: Reports::default(),
             ring: Arc::new(SpscRing::new(in_ch, 32768)),
             missing_frames: AtomicU64::new(0),
             cap_dropped: AtomicU64::new(0),
@@ -1411,7 +1423,10 @@ mod win_audio {
                 }
 
                 shared.detail.lock().unwrap().clear();
+                shared.stream.fetch_add(1, Ordering::Relaxed);
+                shared.lag_qpc.store(0, Ordering::Release);
                 shared.status.store(STATUS_RUNNING, Ordering::Release);
+                let mut last_position = (0, 0);
 
                 let mut kf = ClockKalman::hardware();
                 let mut cap_stream_kf = ClockKalman::packet_timeline();
@@ -1583,12 +1598,14 @@ mod win_audio {
                             *shared.stream_snap.lock().unwrap() = Some(snap);
                         }
 
+                        let mut observed = None;
                         if let Some((ref clk, dev_freq)) = clock {
                             let mut c_pos: u64 = 0;
                             let mut c_qpc: u64 = 0;
                             if ((*(*clk.as_ptr()).vtbl).get_position)(clk.as_ptr(), &mut c_pos, &mut c_qpc)
                                 >= 0
                             {
+                                observed = Some((c_pos, dev_freq, c_qpc));
                                 kf.update(c_pos, dev_freq, c_qpc, HNS_PER_SEC);
                                 shared
                                     .drift_ppm_bits
@@ -1596,11 +1613,21 @@ mod win_audio {
                                 shared.clock_locked.store(kf.is_locked(), Ordering::Release);
                             }
                         } else if last_dev_pos > 0 && last_qpc_pos > 0 {
+                            observed = Some((last_dev_pos, u64::from(samplerate), last_qpc_pos));
                             kf.update(last_dev_pos, u64::from(samplerate), last_qpc_pos, HNS_PER_SEC);
                             shared
                                 .drift_ppm_bits
                                 .store(kf.drift_ppm().to_bits(), Ordering::Release);
                             shared.clock_locked.store(kf.is_locked(), Ordering::Release);
+                        }
+                        if let Some((pos, freq, stamp)) = observed {
+                            if pos < last_position.0 || stamp < last_position.1 {
+                                shared.stream.fetch_add(1, Ordering::Relaxed);
+                            }
+                            last_position = (pos, stamp);
+                            let lag = stamp as f64 / HNS_PER_SEC as f64 - pos as f64 / freq as f64;
+                            shared.lag_bits.store(lag.to_bits(), Ordering::Relaxed);
+                            shared.lag_qpc.store(stamp, Ordering::Release);
                         }
                     }
                 }
@@ -1642,8 +1669,10 @@ mod win_audio {
         let fs = f64::from(samplerate);
         let qpc_freq = capture.qpc_freq;
 
+        let mut watch = Watch::default();
+        let mut underruns = 0;
         let mut first_open = true;
-        let mut last_hw_drift: Option<(String, f64)> = None;
+        let mut last_hw_drift = None;
         let mut active_pipe = Pipeline::silent(in_ch, slot.channels);
         {
             let mut pending = slot.pending_pipeline.lock().unwrap();
@@ -1793,9 +1822,11 @@ mod win_audio {
                 let disk_seed = slot.clock_seed.as_ref().and_then(|s| s.matching(&fmt_name));
                 let seed = disk_seed.filter(|_| first_open);
                 let reconnect = !first_open && capture.clock_locked.load(Ordering::Acquire);
+                // Same identity as fmt_name, but Copy so the callback never clones a String.
+                let format_key = (fmt, samplerate, is_exclusive, buf_frames);
                 let reconnect_seed = last_hw_drift
                     .as_ref()
-                    .filter(|(f, _)| f == &fmt_name)
+                    .filter(|(f, _)| f == &format_key)
                     .map(|(_, p)| *p)
                     .or(disk_seed);
                 first_open = false;
@@ -1821,6 +1852,11 @@ mod win_audio {
                 let mut processed: Vec<Vec<f64>> = (0..slot.channels).map(|_| vec![0.0; max_blk]).collect();
                 let mut dither_rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (slot.channels as u64);
                 let mut last_step_qpc = qpc_now();
+                watch.open(last_step_qpc as f64 / qpc_freq as f64);
+                let mut submitted = u64::from(buf_frames); // successful pre-prime
+                let mut produced_total = 0u64;
+                let mut alignment = 0.;
+                let mut resumed = false;
                 let mut last_write = Instant::now();
 
                 // Hot-swap crossfade state (15 ms fade-out -> swap -> 15 ms fade-in)
@@ -1880,10 +1916,12 @@ mod win_audio {
                     // 1. Update playback hardware clock Kalman filter via IAudioClock::GetPosition
                     //    (IAudioClock QPC is always in 100-ns HNS_PER_SEC units).
                     let now_qpc = qpc_now();
+                    let mut position = (0, 0, 0);
                     if let Some((ref clk, dev_freq)) = clock {
                         let mut p_pos: u64 = 0;
                         let mut p_qpc: u64 = 0;
                         if ((*(*clk.as_ptr()).vtbl).get_position)(clk.as_ptr(), &mut p_pos, &mut p_qpc) >= 0 {
+                            position = (p_pos, dev_freq, p_qpc);
                             kf.update(p_pos, dev_freq, p_qpc, HNS_PER_SEC);
                         }
                     }
@@ -1898,6 +1936,7 @@ mod win_audio {
                             if hr < 0 {
                                 return Err(format!("Startup silence release failed: {hr:#x}"));
                             }
+                            submitted += u64::from(write_frames);
                             last_step_qpc = now_qpc;
                             last_write = Instant::now();
                             continue;
@@ -1927,6 +1966,8 @@ mod win_audio {
                         if hr < 0 {
                             return Err(format!("Playback silence release failed: {hr:#x}"));
                         }
+                        submitted += u64::from(write_frames);
+                        resumed = true;
                         last_step_qpc = now_qpc;
                         last_write = Instant::now();
                         continue;
@@ -1938,7 +1979,7 @@ mod win_audio {
                         }
                         let cur_seed = last_hw_drift
                             .as_ref()
-                            .filter(|(f, _)| f == &fmt_name)
+                            .filter(|(f, _)| f == &format_key)
                             .map(|(_, p)| *p)
                             .or(disk_seed);
                         ctrl = DacSyncController::new(fs, target_i as f64)
@@ -1995,6 +2036,7 @@ mod win_audio {
 
                     if advance > 0 {
                         resampler.align_start(advance, wf);
+                        alignment = resampler.total_consumed_exact();
                     }
 
                     // 3. Race-free, packet-free continuous buffer conservation law + Kalman clock ratio!
@@ -2007,6 +2049,7 @@ mod win_audio {
                         .lock()
                         .unwrap()
                         .filter(|s| s.is_fresh(now_qpc, 0.25));
+                    let mut predicted = false;
                     let b_cont_before = if let Some(s) = snap {
                         let est = s.predict_frames(now_qpc, fs)
                             - (slot.cap_dropped.load(Ordering::Acquire) as f64)
@@ -2015,6 +2058,7 @@ mod win_audio {
                             + (pad_frames as f64)
                             - resampler.total_consumed_exact();
                         if (est - raw_total).abs() <= 4096.0 {
+                            predicted = s.is_fresh(now_qpc, 0.05);
                             est
                         } else {
                             raw_total
@@ -2031,7 +2075,7 @@ mod win_audio {
                     let hw_drift_ppm = if kf.is_locked() && capture.clock_locked.load(Ordering::Acquire) {
                         let cap_ppm = f64::from_bits(capture.drift_ppm_bits.load(Ordering::Acquire));
                         let diff = kf.drift_ppm() - cap_ppm;
-                        last_hw_drift = Some((fmt_name.clone(), diff));
+                        last_hw_drift = Some((format_key, diff));
                         Some(diff)
                     } else {
                         None
@@ -2053,8 +2097,11 @@ mod win_audio {
                     slot.clock_valid.store(ctrl.clock_valid(), Ordering::Release);
 
                     // 4. Resample `wf` frames (zero-pad gracefully if capture temporarily stalled)
+                    let consumed = resampler.total_consumed_exact();
+                    let swapping = swap_stage != 0 || slot.swap_requested.load(Ordering::Acquire);
                     let produced = resampler.process_into(&mut resampled, wf);
                     if produced < wf {
+                        underruns += 1;
                         slot.missing_frames
                             .fetch_add((wf - produced) as u64, Ordering::Relaxed);
                         for ch in resampled.iter_mut() {
@@ -2124,6 +2171,38 @@ mod win_audio {
                     if hr < 0 {
                         return Err(format!("Playback ReleaseBuffer failed: {hr:#x}"));
                     }
+                    // Snapshot the pre-render boundary only after successful submission.
+                    // Current-block starvation invalidates the interval immediately.
+                    let time_s = now_qpc as f64 / qpc_freq as f64;
+                    let stamp = capture.lag_qpc.load(Ordering::Acquire);
+                    let capture_lag_s = if (time_s - stamp as f64 / HNS_PER_SEC as f64).abs() < 0.05 {
+                        f64::from_bits(capture.lag_bits.load(Ordering::Relaxed))
+                    } else { f64::NAN };
+                    let point = Point {
+                        time_s, device_position: position.0, device_frequency: position.1,
+                        device_qpc_100ns: position.2, block: wf as u64,
+                        raw: raw_total, continuous: b_cont, smoothed: ctrl.buffer_level(),
+                        alignment, startup_pad: pad_frames, base_read: ring_base_read,
+                        padding: if is_exclusive { f64::NAN } else { (buf_frames-write_frames) as f64 },
+                        produced: produced_total, submitted, consumed,
+                        missing: slot.missing_frames.load(Ordering::Relaxed), underruns,
+                        discarded: ring_discarded, dropped: slot.cap_dropped.load(Ordering::Relaxed),
+                        capture_faults: capture.discontinuities.load(Ordering::Relaxed)
+                            + capture.pos_skips.load(Ordering::Relaxed),
+                        capture_stream: capture.stream.load(Ordering::Relaxed),
+                        capture_anchor: snap.map_or(0, |s| s.dev_pos0),
+                        injected: capture.inject_active.load(Ordering::Acquire) as u64,
+                        swap: swapping as u64, locked: ctrl.clock_valid() as u64,
+                        predicted: (predicted && !resumed && produced == wf
+                            && capture.status.load(Ordering::Acquire) == STATUS_RUNNING) as u64,
+                        rate_ppm: ctrl.rate_ppm(), hw_ppm: ctrl.hw_drift_ppm(),
+                        trim_ppm: ctrl.phase_trim_ppm(), integral_ppm: ctrl.integral_trim_ppm(),
+                        capture_lag_s, ..Point::default()
+                    };
+                    watch.update(point, fs, &capture.reference, slot.is_reference, &slot.reports);
+                    resumed = false;
+                    submitted += u64::from(write_frames);
+                    produced_total += produced as u64;
                     last_write = Instant::now();
                 }
 
@@ -2294,9 +2373,8 @@ pub extern "C" fn dsp_engine_start(json_ptr: *const u8, json_len: usize) -> i32 
         let mut slots = Vec::with_capacity(topology.outputs.len());
         for (ok, (pipe, cfg_str, seed)) in topology.outputs.iter().zip(pipes) {
             let s = Arc::new(OutputSlot::new(
-                ok.device.clone(),
-                ok.channels,
-                ok.exclusive,
+                ok,
+                slots.is_empty(),
                 target_level,
                 topology.capture_channels,
                 pipe,
@@ -2513,6 +2591,7 @@ pub extern "C" fn dsp_engine_status(out_ptr: *mut u8, out_cap: usize) -> i32 {
                         let clipped = s.clipped.load(Ordering::Relaxed);
                         json!({
                             "slot": idx,
+                            "clock_watch": s.reports.status(),
                             "device": s.device,
                             "status": st,
                             "detail": detail,

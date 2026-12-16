@@ -460,7 +460,7 @@ def pair(sup):
     return outputs
 
 
-def native_reading(st, slots):
+def native_reading(st, slots, *, include_events=False):
     if not st or not st.get("running") or (st.get("capture") or {}).get("status") in ("waiting", "starting"):
         return None
     by_slot = {int(o.get("slot", -1)): o for o in (st.get("outputs") or [])}
@@ -486,8 +486,12 @@ def native_reading(st, slots):
             "startup_seed_ppm": o.get("startup_seed_ppm"),
             "startup_shift_ms": o.get("startup_shift_ms"),
         })
+        if watch := o.get("clock_watch"):
+            readings[-1]["clock_watch"] = {k: v for k, v in watch.items()
+                                            if include_events or k != "recent_events"}
     delta = readings[1]["samples"] - readings[0]["samples"]
     out = {
+        "generation": st.get("generation"),
         "outputs": readings,
         "buffer_difference_ms": round(delta * 1000 / config.DEFAULT["sample_rate"], 3),
         "engine_backend": "rust",
@@ -505,7 +509,7 @@ def read_pair(outputs, sample):
     if outputs and outputs[0][1] == 0 and getattr(outputs[0][0], "native_slot", None) is not None:
         status_fn = getattr(outputs[0][0], "read_status", None) or dsp_status
         st = status_fn()
-        return native_reading(st, [(p.native_slot, d) for p, _, d in outputs])
+        return native_reading(st, [(p.native_slot, d) for p, _, d in outputs], include_events=True)
     readings = []
     for slot, (_, port, device) in enumerate(outputs):
         value = sample(slot, port)
@@ -572,7 +576,23 @@ class TimingHistory:
                 "mean_rate_ppm": [round(sum(r[i] for r in self.rows) / n, 2) for i in (2, 3)]}
 
 
+def clock_events(reading, seen, timestamp):
+    """Drain a copy of the native history. Other status clients cannot consume it."""
+    for slot, output in enumerate(reading["outputs"]):
+        watch = output.get("clock_watch") or {}
+        key = (reading.get("generation"), slot, output["device"])
+        for event in watch.pop("recent_events", []):
+            last = seen.get(key, 0)
+            if event["events"] <= last:
+                continue
+            seen[key] = event["events"]
+            yield dict(event, slot=slot, device=output["device"],
+                       timestamp=timestamp - (watch["time_s"] - event["event_s"]),
+                       missed_events=event["events"] - last - 1)
+
+
 def run(sup):
+    seen = {}
     sample, backend = reader()
     log = logging.Logger("roomfix.timing", logging.INFO)
     handler = logging.handlers.RotatingFileHandler(config.data_dir() / "timing.log", maxBytes=2_000_000,
@@ -610,14 +630,18 @@ def run(sup):
                 data["buffers_settled"] = window.update(now, reading)
                 data["history"] = history.update(now, reading, uptime_s=age)
                 if reading:
+                    events = list(clock_events(reading, seen, data["timestamp"]))
+                    if events:
+                        data["clock_events"] = events
                     data.update(reading)
                     recent.append((now, reading["outputs"]))
                 else:
                     recent.clear()
                 sup.sync_recent = (outputs, tuple(recent))
                 sup.timing = (outputs, data) if reading else None
-                if now >= next_log:
+                if now >= next_log or "clock_events" in data:
                     log.info(json.dumps(data, ensure_ascii=False))
+                if now >= next_log:
                     next_log = now + (1 if age < 60 else 30)
             sup.quit.wait(interval)
     finally:
