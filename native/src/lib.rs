@@ -6,6 +6,7 @@ use std::time::Duration;
 use tungstenite::{client, Message, WebSocket};
 
 type Socket = WebSocket<TcpStream>;
+mod clock_watch;
 mod control;
 mod dsp;
 mod history;

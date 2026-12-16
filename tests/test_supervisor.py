@@ -1683,6 +1683,8 @@ def test_native_rust_supervisor_lifecycle_hot_reload_and_pll_telemetry(tmp_path,
                     "samples": 1024.0 + (0.2 if i == 1 else 0.0),
                     "rate_ppm": 17.92 if i == 0 else 17.76,
                     "hw_drift_ppm": 17.92 if i == 0 else 17.76,
+                    "clock_watch": dict(epoch=1, pending=False, time_s=now[0]+1, phase_time_s=now[0]+1,
+                                        phase_us=(now[0]+1) * (17.92 if i == 0 else 17.76)),
                     "phase_trim_ppm": 0.0, "clock_valid": True, "clipped": 0,
                     "config_json": json.dumps(o["config"]),
                 }

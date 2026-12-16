@@ -12,6 +12,29 @@ MAX_AGE = 14 * 86400
 MAX_PPM = 100
 MAX_STD = 5
 SAVE_INTERVAL = 900
+CLEAN_SECONDS = 120
+WARMUP_SECONDS = 60
+
+
+def estimate(rows):
+    """Median of long-baseline slopes, in microseconds per second (ppm).
+
+    Pair corresponding observations in each half to resist timestamp outliers.
+    Also check each half independently so a real frequency change has to settle.
+    """
+    def slopes(block):
+        half = len(block) // 2
+        return [(b - a) / (end - start)
+                for (start, a), (end, b) in zip(block, block[-half:])]
+
+    mid = len(rows) // 2
+    rates = slopes(rows)
+    ppm = statistics.median(rates)
+    spread = statistics.pstdev(rates)
+    first, last = (statistics.median(slopes(part)) for part in (rows[:mid], rows[mid:]))
+    if (abs(ppm) <= MAX_PPM and spread <= MAX_STD and abs(first - last) <= 5
+            and max(abs(first - ppm), abs(last - ppm)) <= 5):
+        return ppm, spread
 
 
 def identity(source, spec, output):
@@ -44,8 +67,10 @@ class ClockMemory:
         self.keys = []
         self.next_save = {}
         self.generation = None
+        self.samplerate = None
 
     def prepare(self, source, spec):
+        self.samplerate = spec["samplerate"]
         now = time.time()
         try:
             records = json.loads(self.path.read_text("utf8"))
@@ -78,40 +103,54 @@ class ClockMemory:
         if st.get("generation") != self.generation:
             self.generation = st.get("generation")
             self.windows.clear()
-        if measuring or cap.get("status") != "running" or not cap.get("clock_locked"):
+        if (measuring or cap.get("inject_active") or cap.get("status") != "running"
+                or not cap.get("clock_locked") or st.get("samplerate", self.samplerate) != self.samplerate):
             self.windows.clear()
             return
         by_slot = {o["slot"]: o for o in st["outputs"]}
         changed = {}
         for slot, (key, name) in enumerate(self.keys):
             output = by_slot.get(slot, {})
-            ppm, fmt = output.get("hw_drift_ppm"), output.get("format")
+            fmt = output.get("format")
+            watch = output.get("clock_watch") or {}
+            stamp, phase = watch.get("phase_time_s"), watch.get("phase_us")
+            current = watch.get("time_s")
+            # Refuse to learn from a stale/legacy DLL, an unconfirmed edge or
+            # any interval that the callback has marked discontinuous.
             if (output.get("device") != name or output.get("status") != "running"
                     or not output.get("clock_valid") or not fmt or output.get("swap_pending")
-                    or not isinstance(ppm, (float, int)) or not abs(ppm) <= MAX_PPM
+                    or watch.get("pending", True) or watch.get("injected") or watch.get("epoch") is None
+                    or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (stamp, phase, current))
+                    or not 0 < stamp <= current <= stamp + 0.5
                     or abs(output.get("phase_trim_ppm", math.inf)) > 50):
                 self.windows.pop(key, None)
                 continue
-            if key not in self.windows or self.windows[key][0] != fmt or now - self.windows[key][1][-1][0] > 3:
-                self.windows[key] = (fmt, deque(maxlen=150), now)
-            _, rows, start = self.windows[key]
-            if rows and now - rows[-1][0] < 0.9:
+            token = (fmt, watch["epoch"], output.get("missing_frames"), cap.get("discontinuities"),
+                     cap.get("pos_skips"), cap.get("dropped_frames"))
+            old = self.windows.get(key)
+            if (not old or old[0] != token or not 0 <= now - old[1] <= 3
+                    or not 0 <= stamp - old[2][-1][0] <= 3):
+                rows, start = deque(maxlen=150), stamp
+            else:
+                _, _, rows, start = old
+                if stamp - rows[-1][0] < 0.85:
+                    continue
+            rows.append((stamp, phase))
+            self.windows[key] = (token, now, rows, start)
+            if stamp - start < WARMUP_SECONDS + CLEAN_SECONDS or now < self.next_save.get(key, 0):
                 continue
-            rows.append((now, ppm))
-            if now - start < 180 or now < self.next_save.get(key, 0):
-                continue
-            # At least 100 fresh observations covering two minutes, excluding
-            # the first minute of continuous lock even on a marginal clock.
-            rates = [x for t, x in rows if t >= now - 120]
-            if len(rates) < 100:
+            # Include the last point BEFORE the cutoff to span a full 120 s.
+            while len(rows) > 1 and rows[1][0] <= stamp - CLEAN_SECONDS:
+                rows.popleft()
+            if len(rows) < 100 or stamp - rows[0][0] < CLEAN_SECONDS:
                 continue
             self.next_save[key] = now + 30
-            spread = statistics.pstdev(rates)
-            mid = len(rates) // 2
-            if spread > MAX_STD or abs(statistics.median(rates[:mid]) - statistics.median(rates[mid:])) > 5:
+            fit = estimate(list(rows))
+            if fit is None:
                 continue
-            changed[key] = dict(saved=time.time(), ppm=round(statistics.median(rates), 4),
-                                std=round(spread, 4), count=len(rates), format=fmt)
+            ppm, spread = fit
+            changed[key] = dict(saved=time.time(), ppm=round(ppm, 4), std=round(spread, 4),
+                                count=len(rows), format=fmt)
         if changed:
             records = self.records | changed
             recent = sorted(records, key=lambda k: records[k]["saved"], reverse=True)[:32]

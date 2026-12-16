@@ -835,7 +835,15 @@ class Supervisor:
                 slots = [(p.native_slot, d) for p, _, d in active["pair"]]
                 if len(slots) != 2:
                     raise ValueError("A timing reading requires two outputs.")
-                return {"reading": monitor.native_reading(st, slots)}
+                reading = monitor.native_reading(st, slots, include_events=bool(body.get("include_events")))
+                # Avoid copying sixteen full historical render snapshots per slot into each poll.
+                for output in (reading or {}).get("outputs", []):
+                    watch = output.get("clock_watch") or {}
+                    if "recent_events" in watch:
+                        watch["recent_events"] = [
+                            {k: e[k] for k in ("events", "event_s", "frames", "confidence") if k in e}
+                            for e in watch["recent_events"]]
+                return {"reading": reading}
             if action == "buffers":
                 return {"buffers": {o["device"]: float(o.get("samples", 0.0)) for o in (st.get("outputs") or [])}}
             if action == "inject_clear":
