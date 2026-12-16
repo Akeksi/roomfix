@@ -70,7 +70,13 @@ def reference_autocorrelation(probe, fs):
     below it may be the selected arrival's own sidelobe structure.
     """
     p = np.asarray(probe, dtype=float)
-    env = np.abs(signal.hilbert(signal.fftconvolve(p, p[::-1], mode="full")))
+    return lobe_resolution(np.abs(signal.hilbert(signal.fftconvolve(p, p[::-1], mode="full"))), fs)
+
+
+def lobe_resolution(env, fs):
+    """Main-lobe width and sidelobe bound (as reference_autocorrelation returns them) of the
+    envelope a single isolated arrival has: `env` peaks once, anywhere in the array."""
+    env = np.asarray(env, dtype=float)
     c = int(np.argmax(env))
     env = env / max(float(env[c]), 1e-30)
     m = min(c, len(env) - 1 - c)

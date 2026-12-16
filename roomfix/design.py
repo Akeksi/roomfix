@@ -125,11 +125,31 @@ def fit_peq(f, wanted, fs, n, f_lo, f_hi, max_boost, max_cut):
 
 
 # ---- crossover alignment ---------------------------------------------------
-def _earliest_direct_peak(ir, fs, search_end_s=0.35):
+# An earlier arrival this strong (relative to the selected one), resolved from it within the
+# +-1.2 ms window, is the direct sound: a reflection can be stronger, but never arrive first.
+ARRIVAL_NEAR_RATIO = 0.5
+
+
+def _band_resolution(band, fs):
+    """Main-lobe width and sidelobe bound of one arrival filtered by the arrival band `band`
+    (rfft bins of NFFT): the shape any single wavefront has in the band-limited response."""
+    kernel = np.fft.fftshift(np.fft.irfft(np.asarray(band, dtype=float), NFFT))
+    return diagnostics.lobe_resolution(np.abs(signal.hilbert(kernel)), fs)
+
+
+def _earliest_direct_peak(ir, fs, search_end_s=0.35, band=None):
     """Earliest clear wavefront peak in a band-limited impulse response.
 
     Resists later room/ceiling reflections that can equal or slightly exceed the
-    direct arrival while still ignoring pre-arrival noise and sidelobes.
+    direct arrival while still ignoring pre-arrival noise and sidelobes:
+
+    - more than 1.2 ms (and at most 20 ms) before the strongest peak, an earlier peak of at
+      least 35 % of it, separated from it by a valley below 85 %, is the direct arrival;
+    - with `band` (the arrival band window `ir` was filtered with), an earlier peak within
+      1.2 ms of the one selected so far also is, when it is a resolved arrival of its own
+      (as diagnostics tells one from the band's own ringing) of at least ARRIVAL_NEAR_RATIO.
+      A wall about 20 cm behind a TV reflects 1.1-1.2 ms after the direct sound and can be
+      the stronger of the two; it must not decide the speaker's delay.
     """
     end = min(len(ir), max(1, int(round(search_end_s * fs))))
     env = np.abs(signal.hilbert(ir[:end]))
@@ -141,15 +161,23 @@ def _earliest_direct_peak(ir, fs, search_end_s=0.35):
     lo = max(0, pk - int(round(0.020 * fs)))
     excl = max(1, int(round(0.0012 * fs)))
     k = pk
-    if dsp.db(peak / med) >= 18.0 and pk > lo + excl:
-        pre = env[lo:pk - excl]
-        if len(pre):
-            cands = signal.find_peaks(pre, height=max(0.35 * peak, 10.0 * med), distance=excl)[0]
-            for c in cands:
-                cand = lo + int(c)
-                if float(np.min(env[cand:pk + 1])) < 0.85 * min(float(env[cand]), peak):
-                    k = cand
-                    break
+    clear = dsp.db(peak / med) >= 18.0
+    if clear and pk > lo + excl:
+        # find_peaks never reports the first or last sample of what it is given: keep one
+        # neighbour beyond each end, or a peak exactly excl + 1 samples earlier is missed
+        a = max(0, lo - 1)
+        cands = signal.find_peaks(env[a:pk - excl + 1], height=max(0.35 * peak, 10.0 * med), distance=excl)[0] + a
+        for cand in cands[(cands >= lo) & (cands < pk - excl)]:
+            cand = int(cand)
+            if float(np.min(env[cand:pk + 1])) < 0.85 * min(float(env[cand]), peak):
+                k = cand
+                break
+    if clear and band is not None:
+        near = [c for c in diagnostics._reference_peaks(env, k, fs, _band_resolution(band, fs), excl, excl)
+                if c["delay_samples"] < 0 and c["genuine"] and c["ratio"] >= ARRIVAL_NEAR_RATIO
+                and float(env[c["sample"]]) >= 10.0 * med]
+        if near:
+            k = min(c["sample"] for c in near)
     return float(k + dsp._parabola(env, k))
 
 
@@ -312,7 +340,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
         f_hi = tgt["f_max"] or (GRID[-1] if not len(ok) else GRID[ok[-1]])
         # arrival time of the whole speaker (position 1, direct midband wavefront)
         win = _arrival_band_window(f, float(f_lo), float(f_hi))
-        arrival = _earliest_direct_peak(np.fft.irfft(total[0] * win, NFFT), fs)
+        arrival = _earliest_direct_peak(np.fft.irfft(total[0] * win, NFFT), fs, band=win)
         sel = (GRID >= max(2 * f_lo, 200)) & (GRID <= min(f_hi / 2, 6000))
         if not sel.any():
             sel = (GRID >= f_lo) & (GRID <= f_hi)
@@ -669,7 +697,8 @@ def attach_verification(result, cfg, meas, cal=None, verify_irs=None):
         c["verified"] = _smooth_db(f, np.abs(h) ** 2, FINE) - common + headroom + shift
         f_lo, f_hi = c["range"]
         win = _arrival_band_window(f, f_lo, f_hi)
-        c["verified_arrival_ms"] = round((_earliest_direct_peak(np.fft.irfft(h * win, NFFT), fs) / fs - PRE) * 1000, 3)
+        c["verified_arrival_ms"] = round((_earliest_direct_peak(np.fft.irfft(h * win, NFFT), fs, band=win) / fs - PRE)
+                                          * 1000, 3)
         if sub and sub["device"]:
             # measured through the system audio path: neither its volume nor its latency is known
             mid = (GRID >= 200) & (GRID <= 5000)
