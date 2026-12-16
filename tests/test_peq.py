@@ -69,7 +69,7 @@ def test_diagnose_metrics_and_cascade_processing_order():
     assert diag["max_cancellation_db"] > 15.0
     kinds = {p["kind"] for p in diag["pairs"]}
     assert "near_duplicate" in kinds
-    assert "opposing" in kinds or "concentric_opposing" in kinds
+    assert "opposing" in kinds
     assert peq.log_distance_octaves(3265.0, 3280.0) == pytest.approx(abs(np.log2(3265.0 / 3280.0)))
 
 
@@ -106,7 +106,7 @@ def test_synthetic_narrow_null_does_not_stack_cancelling_filters():
     assert len(flts_m) == 1
     assert diag["max_cancellation_db"] < 0.1
     assert flts_m[0]["q"] <= 3.0
-    assert not any(p["kind"] in ("near_duplicate", "concentric_opposing") for p in diag["pairs"])
+    assert not diag["pairs"]
 
 
 def test_synthetic_two_closely_spaced_resonances_both_preserved():
@@ -147,6 +147,16 @@ def test_synthetic_m_shaped_dip_inside_broad_boost_preserved():
     assert _wrms(f, wanted, flts, fs, 30.0, 18000.0) < 0.15
 
 
+def test_synthetic_all_negative_valley_does_not_add_fake_boost():
+    """Two cuts separated by a shallow negative valley must not spawn a valley-lifting boost."""
+    f, fs = design.GRID, 48000
+    wanted = np.clip(_peq_curve(f, fs, 248.0, 7.5, -5.5) + _peq_curve(f, fs, 320.0, 7.0, -4.0), -12.0, 6.0)
+    flts = design.fit_peq(f, wanted, fs, 12, 30.0, 18000.0, 6.0, 12.0)
+    assert len(flts) == 2
+    assert all(x["gain"] < 0 for x in flts)
+    assert peq.diagnose(flts, fs, f)["max_cancellation_db"] < 0.1
+
+
 def test_synthetic_noisy_treble_stays_compact_and_unclustered():
     f, fs = design.GRID, 48000
     rng = np.random.default_rng(42)
@@ -155,8 +165,8 @@ def test_synthetic_noisy_treble_stays_compact_and_unclustered():
     wanted = np.clip(_peq_curve(f, fs, 6000.0, 0.9, -2.5) + hf_mask * noise, -12.0, 6.0)
     flts = design.fit_peq(f, wanted, fs, 20, 30.0, 18000.0, 6.0, 12.0)
     diag = peq.diagnose(flts, fs, f)
-    assert len(flts) <= 10  # treats n=20 as a budget, not a quota
-    assert diag["max_cancellation_db"] < 9.0
+    assert len(flts) <= 4  # recovers broad cut without chasing random HF spikes
+    assert diag["max_cancellation_db"] < 5.0
     assert not any(p["kind"] == "near_duplicate" for p in diag["pairs"])
 
 
@@ -192,7 +202,7 @@ def test_synthetic_cece_like_3khz_feature_avoids_cluster():
     assert len(flts) <= 8
     assert diag["max_cancellation_db"] < 8.0
     assert diag["max_intermediate_db"] < 5.0
-    assert not any(p["kind"] in ("near_duplicate", "concentric_opposing") for p in diag["pairs"])
+    assert not any(p["kind"] == "near_duplicate" for p in diag["pairs"])
 
 
 def test_sample_rate_and_edge_case_safety():
@@ -291,9 +301,9 @@ def test_archived_cece329d_regression_readonly():
         diag = peq.diagnose(spk["eq"], res["fs"], f, preamp_db=spk["gain"])
         diag_d = peq.diagnose(spk["eq"], res["fs"], f_dense, preamp_db=spk["gain"])
         assert len(spk["eq"]) <= 20
-        assert not any(p["kind"] in ("near_duplicate", "concentric_opposing") for p in diag["pairs"])
-        assert diag_d["max_cancellation_db"] < 9.0
-        assert diag_d["max_intermediate_db"] < 5.0
+        assert not any(p["kind"] == "near_duplicate" for p in diag["pairs"])
+        assert diag_d["max_cancellation_db"] < 8.0
+        assert diag_d["max_intermediate_db"] < 4.5
         assert diag_d["max_intermediate_with_preamp_db"] <= -0.5
         # Predicted-vs-target RMS bands remain well-controlled
         c = res["curves"][si]
