@@ -575,7 +575,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
               "quality": {k: v for k, v in quality.items() if k != "valid_indices"},
               "curves": curves, "freq": GRID, "target": shape,
               "dual_output_timing": meas.get("dual_output_timing", []),
-              "headroom": round(headroom, 1), "warnings": meas.get("warnings", []) + notes,
+              "headroom": round(headroom, 1), "warnings": diagnostics.measurement_warnings(meas, quality) + notes,
               "auto": auto, "shift": shift, "changes": count_changes(cfg),
               "_common": float(common)}
     if verify_irs is not None:

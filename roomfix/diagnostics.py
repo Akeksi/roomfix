@@ -16,6 +16,8 @@ room acoustics or speaker internal DSP group delay as clock drift:
 - Multi-position outlier / unreliable-position detection so bad positions are
   excluded from optimization when healthy positions exist.
 """
+import re
+
 import numpy as np
 from scipy import signal
 
@@ -147,7 +149,8 @@ def _empty_reference(warning):
             "early_peak_ms": None, "late_reflection_ms": None, "selected_direct": False,
             "warning": warning, "classification": "invalid", "ambiguous": False, "reason": warning,
             "primary_sample": None, "secondary_sample": None, "secondary_delay_ms": None,
-            "nearby_arrival_ms": None, "nearby_ratio": None, "exclusion_ms": None,
+            "nearby_arrival_ms": None, "nearby_ratio": None, "competing_delay_ms": None,
+            "competing_ratio": None, "exclusion_ms": None,
             "autocorr_width_ms": None, "candidates": [], "masked_max": None}
 
 
@@ -310,6 +313,10 @@ def analyze_timing_reference(rec_head, probe, fs):
                   "not on a peak of its own")
 
     listed = [c for c in genuine if c["ratio"] >= REF_REPORT_RATIO][:REF_MAX_LISTED]
+    behind = {"near_equal_nearby": nearby, "competing_earlier": early_out, "competing_later": late_out,
+              "nearby_reflection": nearby, "direct_selected": secondary}.get(classification)
+    if classification == "direct_selected" and warning and warning.startswith("Timing reference has two"):
+        behind = nearby
     return {
         "arrival": arrival,
         "snr_db": round(snr_db, 1),
@@ -327,6 +334,8 @@ def analyze_timing_reference(rec_head, probe, fs):
         "secondary_delay_ms": float(secondary["delay_ms"]) if secondary else None,
         "nearby_arrival_ms": float(nearby["delay_ms"]) if nearby else None,
         "nearby_ratio": float(nearby["ratio"]) if nearby else None,
+        "competing_delay_ms": float(behind["delay_ms"]) if behind else None,
+        "competing_ratio": float(behind["ratio"]) if behind else None,
         "exclusion_ms": round(excl_ms, 3),
         "autocorr_width_ms": round(ac["fwhm"] * 1000.0 / fs, 3),
         "candidates": [{key: c[key] for key in ("sample", "delay_ms", "ratio", "prominence", "valley_ratio",
@@ -684,6 +693,191 @@ def check_verification_sweep(rec, ir, sweep, start, fs, prev_ir=None, snr_db=Non
     }
 
 
+def _reference_view(tr):
+    """Classification, the arrival behind it (signed delay ms, ratio) and every listed distinct
+    arrival of one stored timing-reference analysis. Analyses stored before 0.4.9 kept only the
+    former detector's single pick; they are read from early_peak_ms / late_reflection_ms."""
+    kind = tr.get("classification")
+    legacy = kind is None
+    if legacy:
+        w = tr.get("warning") or ""
+        early, late = tr.get("early_peak_ms"), tr.get("late_reflection_ms")
+        if w.startswith("Low timing-reference SNR"):
+            kind = "low_snr"
+        elif tr.get("selected_direct"):
+            kind = "direct_selected"
+        elif w and early is not None:
+            kind = "competing_earlier"
+        elif w and "competing reflection" in w:
+            kind = "competing_later"
+        else:
+            kind = "other" if w else "clean"
+        ratio = tr.get("secondary_ratio")
+        arrivals = [(-float(early), float(ratio or 0.0))] if early is not None else []
+        arrivals += [(float(late), float(ratio or 0.0))] if late is not None else []
+        delay = arrivals[0][0] if arrivals else None
+        tol = 0.2
+    else:
+        delay, ratio = tr.get("competing_delay_ms"), tr.get("competing_ratio")
+        arrivals = [(float(c["delay_ms"]), float(c["ratio"])) for c in tr.get("candidates") or []]
+        tol = 0.5 * float(tr.get("autocorr_width_ms") or 0.4)
+    if kind == "direct_selected" and not tr.get("warning"):
+        kind = "clean"
+    return {"kind": kind, "legacy": legacy, "arrivals": arrivals, "tol": tol,
+            "delay_ms": None if delay is None else float(delay), "ratio": None if ratio is None else float(ratio),
+            "snr_db": tr.get("snr_db"), "warning": tr.get("warning")}
+
+
+def _span(values, fmt="{:.2f}", unit=""):
+    lo, hi = fmt.format(min(values)), fmt.format(max(values))
+    return (lo if lo == hi else f"{lo}–{hi}") + unit
+
+
+def _names(labels):
+    return ", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0]
+
+
+def _selection_shifts(rows):
+    """Arrival each capture locked onto, as a shift (ms) relative to the first capture's choice.
+
+    If two captures locked onto arrivals D ms apart, the first sees a distinct arrival at +D
+    that the other does not, and the other sees one at -D that the first does not.
+    """
+    base = next((v for _, v in rows if any(r >= REF_REPORT_RATIO for _, r in v["arrivals"])), rows[0][1])
+
+    def has(view, d):
+        return any(abs(a - d) <= view["tol"] for a, r in view["arrivals"] if r >= REF_REPORT_RATIO)
+
+    shifts = {}
+    for label, v in rows:
+        shift = 0.0
+        for d, r in base["arrivals"]:
+            if r >= REF_REPORT_RATIO and has(v, -d) and not has(v, d) and not has(base, -d):
+                shift = d
+                break
+        shifts[label] = round(shift, 3)
+    return shifts
+
+
+def consolidate_timing_reference(entries, reference=None, fs=None):
+    """One finding for a timing reference that several captures share.
+
+    Every driver's capture (and a subwoofer delay sync) records the same chirp from the same
+    reference driver, so a property of that chirp repeats once per driver. Delays between
+    drivers stay correct as long as every capture locks onto the same arrival of the chirp;
+    a capture that locks onto an arrival D ms later shifts its driver's delay by D.
+
+    entries: [(label, timing_ref dict)] in capture order. Returns `warning` (needs attention),
+    `note` (informational), `consistent`, `offset_ms` and the per-capture view in `captures`.
+    """
+    rows = [(label, _reference_view(tr)) for label, tr in entries if tr]
+    out = {"warning": None, "note": None, "consistent": True, "offset_ms": None,
+           "captures": [{"label": label, "classification": v["kind"], "delay_ms": v["delay_ms"],
+                         "ratio": v["ratio"], "legacy": v["legacy"]} for label, v in rows]}
+    if not rows:
+        return out
+    shifts = _selection_shifts(rows)
+    for cap in out["captures"]:
+        cap["selection_shift_ms"] = shifts[cap["label"]]
+    levels = sorted(set(shifts.values()))
+    warn, note = [], []
+    if len(levels) > 1:
+        out["consistent"] = False
+        gap = levels[-1] - levels[0]
+        out["offset_ms"] = round(gap, 3)
+        first = [lab for lab, s in shifts.items() if s == levels[0]]
+        last = [lab for lab, s in shifts.items() if s == levels[-1]]
+        warn.append(f"captures locked onto different arrivals {gap:.2f} ms apart ({_names(first)} on the earlier "
+                    f"one, {_names(last)} on the later one), so delays between these drivers may be off by "
+                    f"{gap:.2f} ms; measure again")
+
+    by_kind = {}
+    for label, v in rows:
+        by_kind.setdefault(v["kind"], []).append((label, v))
+
+    def gaps(items):
+        vals = [abs(v["delay_ms"]) for _, v in items if v["delay_ms"] is not None]
+        return _span(vals) if vals else "?"
+
+    def pct(items):
+        vals = [v["ratio"] * 100 for _, v in items if v["ratio"] is not None]
+        return _span(vals, "{:.0f}", "%") if vals else "?"
+
+    def names(items):
+        return _names([label for label, _ in items])
+
+    items = by_kind.get("near_equal_nearby")
+    if items:
+        text = (f"two nearly equal arrivals {gaps(items)} ms apart (the other one reached {pct(items)} of the "
+                f"selected one) in {names(items)}")
+        if out["consistent"]:
+            note.append(f"{text}; every capture locked onto the same one, so delays between drivers are "
+                        f"consistent, but the choice may differ in another measurement and move all arrival "
+                        f"times together by about {gaps(items)} ms")
+        else:
+            warn.append(text)
+    if "competing_earlier" in by_kind:
+        items = by_kind["competing_earlier"]
+        warn.append(f"competing earlier arrival ({gaps(items)} ms earlier, {pct(items)} of peak) in {names(items)}; "
+                    "speaker delay may be sensitive to reflections")
+    if "competing_later" in by_kind:
+        items = by_kind["competing_later"]
+        warn.append(f"strong competing reflection ({gaps(items)} ms later, {pct(items)} of peak) in {names(items)}")
+    if "direct_selected" in by_kind:
+        items = by_kind["direct_selected"]
+        warn.append(f"locked onto an earlier direct arrival in {names(items)} (a reflection {gaps(items)} ms later "
+                    f"reached {pct(items)} of it)")
+    if "low_snr" in by_kind:
+        items = by_kind["low_snr"]
+        snr = [float(v["snr_db"]) for _, v in items if v["snr_db"] is not None]
+        warn.append(f"low signal-to-noise ratio ({_span(snr, '{:.1f}', ' dB') if snr else '?'}) in {names(items)}")
+    for kind in ("other", "invalid"):
+        warn.extend(f"{label}: {v['warning']}" for label, v in by_kind.get(kind, []))
+
+    if fs:
+        # The former check reported the first sample outside its window: often the flank of a lobe
+        edge_ms = (max(1, int(round(REF_PRIMARY_S * fs))) + 1) * 1000.0 / fs
+        if any(v["legacy"] and v["kind"] != "clean" and v["delay_ms"] is not None
+               and abs(abs(v["delay_ms"]) - edge_ms) < 0.006 for _, v in rows):
+            (warn if warn else note).append(
+                f"recorded before 0.4.9 at the edge of the {REF_PRIMARY_S * 1000:.1f} ms window, where that check "
+                "could mistake the flank of a nearer lobe for an arrival; measure again to re-check")
+
+    prefix = f"Timing reference (chirp from {reference})" if reference else "Timing reference"
+    if warn:
+        out["warning"] = f"{prefix}: " + "; ".join(warn) + "."
+    if note:
+        out["note"] = f"{prefix}: " + "; ".join(note) + "."
+    return out
+
+
+_LEGACY_REF_LINE = re.compile(r"^[^:]{1,80}: (Timing reference |Low timing-reference SNR)")
+
+
+def measurement_warnings(meas, audit):
+    """Stored measurement warnings. Measurements made before 0.4.9 stored one timing-reference
+    line per driver; those lines are replaced by the audit's single line per position."""
+    warnings = list(meas.get("warnings") or [])
+    refs = [(q or {}).get("timing_ref") for rows in (meas.get("quality") or {}).values() for q in rows or []]
+    if not any(r and "classification" not in r for r in refs):
+        return warnings
+    kept = [w for w in warnings if not _LEGACY_REF_LINE.match(w)]
+    many = (audit.get("n_positions") or 1) > 1
+    for summary in audit.get("timing_reference") or []:
+        if summary.get("warning"):
+            kept.append((f"Position {summary['position']}: " if many else "") + summary["warning"])
+    return kept
+
+
+def driver_label(cfg, key):
+    """The driver name Measurer uses for a measurement key (s{speaker}w{way} or sub)."""
+    if key == "sub":
+        return "Subwoofer"
+    si, wi = (int(x) for x in key[1:].split("w"))
+    spk = cfg["speakers"][si]["name"]
+    return f"{spk} {cfg['ways'][wi]['name'].lower()}" if len(cfg["ways"]) > 1 else spk
+
+
 def audit_measurement(meas, cfg):
     """Audit stored measurement IRs (and any capture diagnostics) and flag unreliable positions.
 
@@ -697,7 +891,7 @@ def audit_measurement(meas, cfg):
     if "sub" in meas.get("irs", {}):
         keys.append("sub")
     if not keys or keys[0] not in meas.get("irs", {}):
-        return {"status": "good", "excluded_positions": [], "issues": [], "drivers": {}}
+        return {"status": "good", "excluded_positions": [], "issues": [], "drivers": {}, "timing_reference": []}
 
     n_pos = len(meas["irs"][keys[0]])
     capture_q = meas.get("quality") or {}
@@ -731,8 +925,11 @@ def audit_measurement(meas, cfg):
                 "severe": severe,
                 "issues": list(q["issues"]),
             }
-            if ref_info and ref_info.get("warning"):
-                row["issues"].append(ref_info["warning"])
+            if ref_info:
+                # Shared by every driver's capture: reported once per position below
+                view = _reference_view(ref_info)
+                row["timing_ref"] = {"classification": view["kind"], "delay_ms": view["delay_ms"],
+                                     "ratio": view["ratio"], "warning": ref_info.get("warning")}
             if cap and (cap.get("discontinuity") or {}).get("reason"):
                 row["issues"].append(cap["discontinuity"]["reason"])
             if severe and n_pos > 1:
@@ -764,6 +961,28 @@ def audit_measurement(meas, cfg):
         )
 
     any_warn = bool(excluded)
+    # One timing-reference finding per position: the same chirp is captured with every driver
+    reference = driver_label(cfg, f"s0w{n_ways - 1}") if cfg["speakers"] else None
+    timing = []
+    for pi in range(n_pos):
+        entries = []
+        for key in keys:
+            caps = capture_q.get(key) or []
+            ref_info = (caps[pi] or {}).get("timing_ref") if pi < len(caps) else None
+            if ref_info:
+                entries.append((driver_label(cfg, key), ref_info))
+        for t in meas.get("dual_output_timing") or []:
+            if t.get("timing_ref") and int(t.get("position", 1)) == pi + 1:
+                entries.append(("Subwoofer delay sync", t["timing_ref"]))
+        if not entries:
+            continue
+        summary = consolidate_timing_reference(entries, reference, fs)
+        summary["position"] = pi + 1
+        timing.append(summary)
+        for text in (summary["warning"], summary["note"]):
+            if text:
+                any_warn = True
+                issues.append(f"Position {pi + 1}: {text}" if n_pos > 1 else text)
     for key, rows in per_driver.items():
         for r in rows:
             for msg in r["issues"]:
@@ -780,4 +999,5 @@ def audit_measurement(meas, cfg):
         "valid_indices": [p for p in range(n_pos) if p not in bad_positions],
         "issues": issues,
         "drivers": per_driver,
+        "timing_reference": timing,
     }

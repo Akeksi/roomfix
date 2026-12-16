@@ -7,6 +7,7 @@ window (+-59 samples at 48 kHz) was reported as a "competing arrival 1.23 ms awa
 """
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -345,3 +346,209 @@ def test_archived_measurements_reconstructed():
             # same side as the archived report
             assert np.sign(info["nearby_arrival_ms"]) == (-1 if ref.get("early_peak_ms") else 1)
     assert checked >= 1
+
+
+# ---------------- One finding per shared reference ----------------
+
+def _capture_ref(fs, arrivals, **kw):
+    info = _analyze(fs, arrivals, **kw)
+    return {k: v for k, v in info.items() if not k.startswith("_") and k != "arrival"}
+
+
+LEGACY_9_8 = [
+    ("Left", {"snr_db": 63.0, "secondary_ratio": 0.934, "early_peak_ms": 9.81, "confident": False,
+              "warning": "Timing reference has a competing earlier arrival (9.8 ms earlier, 93% of peak); "
+                         "speaker delay may be sensitive to reflections."}),
+    ("Right", {"snr_db": 61.5, "secondary_ratio": 0.924, "early_peak_ms": 9.81, "confident": False,
+               "warning": "Timing reference has a competing earlier arrival (9.8 ms earlier, 92% of peak); "
+                          "speaker delay may be sensitive to reflections."}),
+    ("Subwoofer", {"snr_db": 63.1, "secondary_ratio": 0.918, "early_peak_ms": 9.83, "confident": False,
+                   "warning": "Timing reference has a competing earlier arrival (9.8 ms earlier, 92% of peak); "
+                              "speaker delay may be sensitive to reflections."}),
+]
+
+
+def _legacy_boundary(ratios=(0.755, 0.702, 0.72), early=True, warn=True):
+    out = []
+    for label, r in zip(("Left", "Right", "Subwoofer"), ratios):
+        tr = {"snr_db": 64.0, "secondary_ratio": r, "early_peak_ms": 1.23 if early else None,
+              "late_reflection_ms": None if early else 1.23, "selected_direct": False, "confident": not warn,
+              "warning": (f"Timing reference has a competing earlier arrival (1.2 ms earlier, {r * 100:.0f}% of "
+                          "peak); speaker delay may be sensitive to reflections.") if warn else None}
+        out.append((label, tr))
+    return out
+
+
+def test_shared_near_equal_reference_is_one_note_when_captures_agree():
+    fs = 48000
+    entries = [(label, _capture_ref(fs, [(0.0, 1.0), (-1.125e-3, amp)], noise=1e-3, seed=i))
+               for i, (label, amp) in enumerate((("Left", 0.94), ("Right", 0.95), ("Subwoofer", 0.96)))]
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["consistent"] is True and out["warning"] is None
+    assert out["note"].count("Timing reference") == 1
+    assert "Left, Right and Subwoofer" in out["note"]
+    assert "1.12 ms apart" in out["note"]
+    assert re.search(r"reached 9\d–9\d% of the selected one", out["note"])
+    assert [c["label"] for c in out["captures"]] == ["Left", "Right", "Subwoofer"]
+    assert all(c["classification"] == "near_equal_nearby" for c in out["captures"])
+    assert all(c["selection_shift_ms"] == 0.0 for c in out["captures"])
+
+
+def test_captures_locked_onto_different_arrivals_is_a_warning():
+    """Left and Right locked onto the earlier of two arrivals 1.15 ms apart, the subwoofer
+    capture onto the later one: the subwoofer's delay is then off by 1.15 ms."""
+    fs = 48000
+    earlier_wins = [(0.0, 1.0), (1.15e-3, 0.95)]
+    later_wins = [(0.0, 0.95), (1.15e-3, 1.0)]
+    entries = [("Left", _capture_ref(fs, earlier_wins)), ("Right", _capture_ref(fs, earlier_wins)),
+               ("Subwoofer", _capture_ref(fs, later_wins))]
+    assert entries[0][1]["nearby_arrival_ms"] > 0 > entries[2][1]["nearby_arrival_ms"]
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["consistent"] is False
+    assert out["offset_ms"] == pytest.approx(1.15, abs=0.03)
+    assert "Left and Right on the earlier one, Subwoofer on the later one" in out["warning"]
+    assert "may be off by 1.15 ms" in out["warning"]
+    assert out["note"] is None
+    assert {c["label"]: c["selection_shift_ms"] for c in out["captures"]} == pytest.approx(
+        {"Left": 0.0, "Right": 0.0, "Subwoofer": 1.146}, abs=0.03)
+
+
+def test_flip_check_needs_an_asymmetric_pair():
+    """Arrivals on both sides at the same distance are not a sign of a different choice."""
+    fs = 48000
+    sym = [(0.0, 1.0), (-0.9e-3, 0.6), (0.9e-3, 0.6)]
+    out = diagnostics.consolidate_timing_reference(
+        [("Left", _capture_ref(fs, sym)), ("Right", _capture_ref(fs, sym, noise=1e-3, seed=3))], "Left", fs)
+    assert out["consistent"] is True and out["warning"] is None and out["note"] is None
+
+
+def test_clean_references_consolidate_to_nothing():
+    fs = 48000
+    entries = [(name, _capture_ref(fs, [(0.0, 1.0)], noise=1e-3, seed=i)) for i, name in enumerate("ABC")]
+    out = diagnostics.consolidate_timing_reference(entries, "A", fs)
+    assert out["warning"] is None and out["note"] is None and out["consistent"] is True
+
+
+def test_competing_arrivals_consolidate_with_ratio_range():
+    fs = 48000
+    entries = [(name, _capture_ref(fs, [(0.0, 1.0), (-59 / fs, amp)]))
+               for name, amp in (("Left", 0.80), ("Right", 0.85))]
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["warning"].count("competing earlier arrival") == 1
+    assert "1.23 ms earlier" in out["warning"] and "Left and Right" in out["warning"]
+    assert "recorded before 0.4.9" not in out["warning"]
+
+
+def test_legacy_9_8_ms_reports_consolidate_and_keep_their_warning():
+    out = diagnostics.consolidate_timing_reference(LEGACY_9_8, "Left", 48000)
+    assert out["warning"] == (
+        "Timing reference (chirp from Left): competing earlier arrival (9.81–9.83 ms earlier, 92–93% of peak) "
+        "in Left, Right and Subwoofer; speaker delay may be sensitive to reflections.")
+    assert out["consistent"] is True
+
+
+def test_legacy_boundary_reports_get_a_recheck_hint():
+    out = diagnostics.consolidate_timing_reference(_legacy_boundary(), "Left", 48000)
+    assert out["warning"].count("competing earlier arrival (1.23 ms earlier, 70–76% of peak)") == 1
+    assert "recorded before 0.4.9" in out["warning"]
+    # No warning was given for the later-side flank: nothing to add
+    quiet = diagnostics.consolidate_timing_reference(_legacy_boundary((0.78, 0.82, 0.82), early=False, warn=False),
+                                                     "Left", 48000)
+    assert quiet["warning"] is None and quiet["note"] is None
+
+
+def _one_way_meas(entries_by_key, n_pos=1, warnings=()):
+    cfg = {"speakers": [{"name": "Left", "input": 0, "channels": [0]}, {"name": "Right", "input": 1, "channels": [1]}],
+           "ways": [{"name": "Full range", "min_freq": 0}]}
+    fs = 48000
+    ir = np.zeros(1 << 13)
+    ir[960] = 1.0
+    ir[960:] += np.random.default_rng(0).normal(0, 1e-4, len(ir) - 960)
+    meas = {"fs": fs, "irs": {k: [ir.copy() for _ in range(n_pos)] for k in entries_by_key},
+            "quality": {k: [{"timing_ref": tr} for tr in trs] for k, trs in entries_by_key.items()},
+            "warnings": list(warnings)}
+    return meas, cfg
+
+
+def test_audit_lists_a_shared_reference_once_and_keeps_per_driver_data():
+    legacy = dict(_legacy_boundary())
+    meas, cfg = _one_way_meas({"s0w0": [legacy["Left"]], "s1w0": [legacy["Right"]], "sub": [legacy["Subwoofer"]]})
+    audit = diagnostics.audit_measurement(meas, cfg)
+    timing_lines = [i for i in audit["issues"] if "Timing reference" in i]
+    assert len(timing_lines) == 1 and timing_lines[0].startswith("Timing reference (chirp from Left)")
+    assert "Left, Right and Subwoofer" in timing_lines[0]
+    assert audit["status"] == "warning"
+    for key in ("s0w0", "s1w0", "sub"):
+        row = audit["drivers"][key][0]
+        assert row["timing_ref"]["classification"] == "competing_earlier"
+        assert row["timing_ref"]["delay_ms"] == -1.23
+        assert not any("Timing reference" in msg for msg in row["issues"])
+    assert audit["timing_reference"][0]["position"] == 1
+    json.dumps(audit["timing_reference"])
+
+
+def test_audit_near_equal_note_per_position():
+    fs = 48000
+    pair = _capture_ref(fs, [(0.0, 1.0), (1.125e-3, 0.95)])
+    clean = _capture_ref(fs, [(0.0, 1.0)])
+    meas, cfg = _one_way_meas({"s0w0": [pair, clean], "s1w0": [pair, clean]}, n_pos=2)
+    audit = diagnostics.audit_measurement(meas, cfg)
+    lines = [i for i in audit["issues"] if "Timing reference" in i]
+    assert lines == [i for i in lines if i.startswith("Position 1: Timing reference (chirp from Left): two nearly")]
+    assert len(lines) == 1
+    assert audit["excluded_positions"] == []
+
+
+def test_measurement_warnings_replace_legacy_per_driver_lines():
+    legacy = dict(_legacy_boundary())
+    stored = [f"{name}: {tr['warning']}" for name, tr in _legacy_boundary()] + ["Subwoofer: noisy measurement."]
+    meas, cfg = _one_way_meas({"s0w0": [legacy["Left"]], "s1w0": [legacy["Right"]], "sub": [legacy["Subwoofer"]]},
+                              warnings=stored)
+    audit = diagnostics.audit_measurement(meas, cfg)
+    shown = diagnostics.measurement_warnings(meas, audit)
+    assert shown[0] == "Subwoofer: noisy measurement."
+    assert len(shown) == 2 and shown[1].startswith("Timing reference (chirp from Left): competing earlier")
+    # Measurements made with this version keep their warnings as stored
+    pair = _capture_ref(48000, [(0.0, 1.0), (1.125e-3, 0.95)])
+    meas2, _ = _one_way_meas({"s0w0": [pair]}, warnings=["Timing reference (chirp from Left): x."])
+    assert diagnostics.measurement_warnings(meas2, diagnostics.audit_measurement(meas2, cfg)) == [
+        "Timing reference (chirp from Left): x."]
+
+
+@pytest.mark.parametrize("flip", (False, True))
+def test_simulated_measurement_reports_shared_reference_once(monkeypatch, flip):
+    """Wiring through Measurer.measure(): each capture's reference analysis is replaced by a
+    near-equal pair (the subwoofer-free demo has four captures of the same chirp)."""
+    from roomfix import config, measure, sim
+
+    real = diagnostics.analyze_timing_reference
+    calls = []
+
+    def fake(rec, probe, fs):
+        info = real(rec, probe, fs)
+        n = len(calls)
+        calls.append(n)
+        d = -1.125 if (flip and n == 3) else 1.125
+        info.update(classification="near_equal_nearby", confident=False, ambiguous=True,
+                    warning="Timing reference has two nearly equal arrivals 1.12 ms apart.",
+                    nearby_arrival_ms=d, nearby_ratio=0.95, competing_delay_ms=d, competing_ratio=0.95,
+                    autocorr_width_ms=0.34, candidates=[{"sample": 0, "delay_ms": d, "ratio": 0.95}])
+        return info
+
+    monkeypatch.setattr(diagnostics, "analyze_timing_reference", fake)
+    cfg = config.demo()
+    meas = measure.Measurer(cfg, sim.SimAudio(cfg)).measure()
+    assert len(calls) == 4
+    timing = [w for w in meas["warnings"] if "Timing reference" in w]
+    if flip:
+        assert len(timing) == 1
+        assert timing[0].startswith("Timing reference (chirp from Left tweeter): captures locked onto different")
+        assert "(Left woofer, Left tweeter and Right woofer on the earlier one, Right tweeter on the later one)" \
+            in timing[0]
+    else:
+        assert timing == []  # a consistent pair is a note, listed by the quality audit only
+    audit = diagnostics.audit_measurement(meas, cfg)
+    assert len([i for i in audit["issues"] if "Timing reference" in i]) == 1
+    # per-driver analyses are all kept
+    assert all(meas["quality"][k][0]["timing_ref"]["classification"] == "near_equal_nearby"
+               for k in ("s0w0", "s0w1", "s1w0", "s1w1"))
