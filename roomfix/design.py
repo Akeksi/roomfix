@@ -21,9 +21,8 @@ import math
 
 import numpy as np
 from scipy import signal
-from scipy.optimize import least_squares
 
-from . import config, crossover, diagnostics, dsp
+from . import config, crossover, diagnostics, dsp, peq
 from .measure import PRE, protect_response
 
 NFFT = 1 << 16
@@ -80,48 +79,9 @@ def target_curve(f, t):
 
 
 # ---- EQ fitting ----------------------------------------------------------
-def _peq_db(params, fs, f):
-    total = np.zeros(len(f))
-    for lf, g, lq in np.reshape(params, (-1, 3)):
-        total += dsp.db(dsp.response([{"type": "Peaking", "freq": 2 ** lf, "q": 2 ** lq, "gain": g}], fs, f))
-    return total
-
-
 def fit_peq(f, wanted, fs, n, f_lo, f_hi, max_boost, max_cut):
     """Peaking filters whose combined response approximates `wanted` (dB) on grid f."""
-    mask = (f >= f_lo) & (f <= f_hi)
-    if not mask.any():
-        return []
-    weight = np.where(mask, 1.0, 0.5)
-
-    def cost(p):
-        return (_peq_db(p, fs, f) - wanted) * weight
-
-    params, lo, hi = np.zeros(0), [], []
-    for _ in range(n):
-        resid = np.where(mask, wanted - _peq_db(params, fs, f), 0.0)
-        k = int(np.argmax(np.abs(resid)))
-        if abs(resid[k]) < 1.0:
-            break
-        a = b = k  # width of the bump at half height
-        while a > 0 and resid[a - 1] * resid[k] > 0 and abs(resid[a - 1]) > abs(resid[k]) / 2:
-            a -= 1
-        while b < len(f) - 1 and resid[b + 1] * resid[k] > 0 and abs(resid[b + 1]) > abs(resid[k]) / 2:
-            b += 1
-        bw = max(np.log2(f[b] / f[a]), 0.1)
-        # narrow filters only in the bass, where the room response is stable across the seat
-        q_max = float(np.interp(np.log(f[k]), np.log([150.0, 1000.0]), [10.0, 3.0]))
-        lo += [max(np.log2(f[k]) - 0.5, np.log2(f_lo)), -max_cut, np.log2(0.4)]
-        hi += [min(np.log2(f[k]) + 0.5, np.log2(f_hi)), max_boost, np.log2(q_max)]
-        new = [np.log2(f[k]), resid[k], np.log2(np.sqrt(2 ** bw) / (2 ** bw - 1))]
-        params = np.concatenate([params, np.clip(new, np.array(lo[-3:]) + 1e-6, np.array(hi[-3:]) - 1e-6)])
-    if not len(params):
-        return []
-    fit = least_squares(cost, params, bounds=(lo, hi), max_nfev=40)
-    filters = [{"type": "Peaking", "freq": round(float(2 ** lf), 1), "q": round(float(2 ** lq), 2),
-                "gain": round(float(g), 1)} for lf, g, lq in fit.x.reshape(-1, 3)]
-    return sorted((x for x in filters if abs(x["gain"]) >= 0.5 and dsp.pole_radius(x, fs) < 0.999999),
-                  key=lambda x: x["freq"])
+    return peq.fit(f, wanted, fs, n, f_lo, f_hi, max_boost, max_cut)
 
 
 # ---- crossover alignment ---------------------------------------------------
