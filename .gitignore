@@ -9,6 +9,7 @@ venv/
 build/
 dist/
 *.spec
+native/target/
 
 # Local tooling and data that must never be pushed
 *.log

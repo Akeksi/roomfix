@@ -2,6 +2,10 @@
 import argparse
 import os
 import sys
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import tempfile
 import threading
 import time
@@ -9,7 +13,7 @@ import webbrowser
 
 from . import __version__
 
-IDLE_S = 30 * 60  # started from the tray icon: close this long after the page was last open
+IDLE_S = 5 * 60  # started from the tray icon: close this long after the page was last open
 
 
 def _log_to_file():
@@ -79,7 +83,7 @@ def main():
     try:
         if not args.demo and not args.from_tray:
             from . import engine
-            if config.load().get("backend") == "camilladsp" and engine._yamls():
+            if config.is_pipeline_backend(config.load().get("backend")) and engine._yamls():
                 engine.ensure_running()
         try:
             app = App(demo=args.demo)

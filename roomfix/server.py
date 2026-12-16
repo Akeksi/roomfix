@@ -1,16 +1,18 @@
 """Local web UI: a small JSON API plus static files, bound to 127.0.0.1 only."""
 import copy
+import hashlib
 import json
 import shutil
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 
-from . import __version__, audio, config, corrections, design, dsp, engine, measure, sim
+from . import __version__, audio, config, continuous, corrections, design, diagnostics, dsp, engine, live, measure, sim, verification
 
 WEB = Path(__file__).parent / "web"
 MAX_BODY = 4 * 1024 * 1024
@@ -64,7 +66,8 @@ class App:
         self.cfg = config.demo() if demo else config.load()
         if not demo and not self.cfg["capture_device"]:  # first run: find the virtual cable
             self.cfg["capture_device"] = config.guess_capture(self.devices()["inputs"])
-        self.meas = self.verify_irs = self.design = self.meas_id = None
+        self.meas = self.design = self.meas_id = None
+        self.verification = None
         self.design_version = 0
         self.job = {"running": False, "action": "", "progress": 0, "message": "", "active": None,
                     "prompt": None, "error": None, "result": None}
@@ -78,6 +81,7 @@ class App:
         self.note = ""  # about the saved correction in use, when the page cannot show it
         corrections.ensure()
         if not demo:
+            verification.import_legacy()
             self._load_measurement()
 
     # ---- helpers ---------------------------------------------------------
@@ -137,13 +141,87 @@ class App:
         except Exception:
             traceback.print_exc()
 
-    def redesign(self, keep_verify=False):
-        if not keep_verify:
-            self.verify_irs = None
+    def _verification_key(self, design_result=None):
+        # Empty controls and explicit zero/false values mean the same thing.
+        # Include the designed DSP fingerprint so algorithm updates automatically invalidate older checks.
+        cfg = self.cfg
+        settings = {k: cfg[k] for k in ("target", "sub", "ways", "speakers", "crossover",
+                                         "backend", "capture_device", "capture_loopback")}
+        settings["adjust"] = design.changes(cfg, len(cfg["speakers"]), len(cfg["ways"]))
+        res = design_result if design_result is not None else self.design
+        if (res is None and self.meas is not None and self.meas.get("layout") == self.layout()
+                and not config.validate(cfg)):
+            res = design.design(cfg, self.meas, self.calibration(), None)
+        sig = design.signature(res) if res is not None else None
+        mic = config.data_dir() / "mic_cal.txt"
+        digest = hashlib.sha256(json.dumps([verification.FORMAT, self.meas_id, self.layout(), settings, sig],
+                                           sort_keys=True).encode())
+        if cfg["mic_cal_name"] and mic.exists():
+            digest.update(mic.read_bytes())
+        return digest.hexdigest()
+
+    def _history(self, key, result, irs, sweeps):
+        if irs is not None:
+            self.verification = (key, time.time(), np.asarray(irs), sweeps or [])
+            try:
+                verification.save(*self.verification)
+            except OSError:
+                traceback.print_exc()
+                result["warnings"].append("Could not save this verification to disk.")
+        entries = verification.recordings(key)
+        if not self.verification or self.verification[0] != key:
+            for path in entries:
+                try:
+                    record = verification.load(path, len(self.cfg["speakers"]))
+                    if record[0] == key:
+                        self.verification = record
+                        break
+                except Exception:
+                    traceback.print_exc()
+        if self.verification and self.verification[0] == key:
+            _, timestamp, saved, trace = self.verification
+            result.update(verified_at=timestamp, verification_sweeps=trace,
+                          earlier_checks=[int(p.stem) for p in entries
+                                          if int(p.stem) < round(timestamp * 1_000_000)])
+            return saved
+        return None
+
+    def comparison(self, stamp):
+        """Read a matching earlier check without changing the displayed or playing design."""
+        with self.lock:
+            if self.job["running"] or not self.design or stamp not in self.design.get("earlier_checks", []):
+                raise ValueError("Check no longer available for these settings.")
+            key = self._verification_key()
+            path = verification.folder(key) / f"{stamp}.npz"
+            match, timestamp, irs, sweeps = verification.load(path, len(self.cfg["speakers"]))
+            if match != key:
+                raise ValueError("Verification settings differ.")
+            result = design.design(self.cfg, self.meas, self.calibration(), irs)
+            repeatability = []
+            if self.verification and self.verification[0] == key:
+                latest_irs = self.verification[2]
+                fs = self.meas["fs"]
+                for si, spk in enumerate(self.cfg["speakers"]):
+                    if si < len(latest_irs) and si < len(irs):
+                        rep = diagnostics.compare_band_timing(latest_irs[si], irs[si], fs)
+                        rep["name"] = spk["name"]
+                        repeatability.append(rep)
+            return {"verified_at": timestamp, "verification_sweeps": sweeps,
+                    "repeatability": repeatability,
+                    "curves": [c["verified"] for c in result["curves"]]}
+
+    def redesign(self, verify_irs=None, sweeps=None):
         if self.meas is None or self.meas.get("layout") != self.layout() or config.validate(self.cfg):
             self.design = None
         else:
-            self.design = design.design(self.cfg, self.meas, self.calibration(), self.verify_irs)
+            cal = self.calibration()
+            result = design.design(self.cfg, self.meas, cal, None)
+            info = {"warnings": []}
+            saved = self._history(self._verification_key(result), info, verify_irs, sweeps)
+            design.attach_verification(result, self.cfg, self.meas, cal, saved)
+            result["warnings"].extend(info.pop("warnings"))
+            result.update(info)
+            self.design = result
         self.design_version += 1
 
     def state(self):
@@ -161,27 +239,40 @@ class App:
         saved = [dict(e, editable=e["editable"] and e.pop("layout") == layout) for e in corrections.entries()]
         with self.lock:
             job = dict(self.job)
+        pb = engine.playback() if config.is_pipeline_backend(self.cfg["backend"]) else None
+        if pb is not None:
+            eng_status = "on" if (pb.get("enabled") and any(e.get("status") == "running" for e in pb.get("engines") or [])) else "off"
+        else:
+            eng_status = engine.status(self.cfg)
         return {
             "version": __version__,
             "cfg": self.cfg, "demo": self.demo, "devices": self.devices(), "errors": self.errors(),
-            "job": job, "engine": engine.status(self.cfg), "design_version": self.design_version,
-            "playback": engine.playback() if self.cfg["backend"] == "camilladsp" else None,
+            "job": job, "engine": eng_status, "design_version": self.design_version,
+            "playback": pb,
             "has_design": self.design is not None, "way_names": config.WAY_NAMES,
             "wiring_ok": len(self.cfg["ways"]) == 1 or self.cfg["wiring_confirmed"] == config.wiring_key(self.cfg),
             "corrections": saved, "settings_version": self.settings_version, "correction_note": self.note,
-            "unapplied": self.unapplied(),
+            "unapplied": self.unapplied(pb),
         }
 
-    def unapplied(self):
-        """Whether the result on the page is not the correction in use: changed settings, or
-        a new measurement, that have not been applied."""
+    def unapplied(self, playback=None):
+        """Whether the result on the page is not the correction in use: changed settings,
+        switched playback engine backend, or a new measurement that has not been applied."""
         if self.design is None or self.note:
             return False
+        if not self.demo and config.is_pipeline_backend(self.cfg["backend"]):
+            pb = playback if playback is not None else engine.playback()
+            if pb and pb.get("enabled") and pb.get("engine_backend") and pb.get("engine_backend") != self.cfg["backend"]:
+                return True
         try:
             meta = corrections.get(corrections.active())
         except ValueError:
             return True
-        return (meta.get("settings") != corrections.settings_of(self.cfg)
+        saved = copy.deepcopy(meta.get("settings") or {})
+        current = corrections.settings_of(self.cfg)
+        for settings in (saved, current):
+            settings["adjust"] = design.changes(settings, len(self.cfg["speakers"]), len(self.cfg["ways"]))
+        return (saved != current
                 or meta.get("measurement") != self.meas_id or meta.get("layout") != self.layout())
 
     # ---- saved corrections -------------------------------------------------
@@ -192,12 +283,17 @@ class App:
         parts = [(name + ": " if name else "") + f"tilt {t['tilt']:+g} dB/oct, bass {t['bass_boost']:+g} dB"]
         if t.get("points"):
             parts.append("own curve")
+        if t.get("natural_hf"):
+            parts.append("natural treble")
         if t.get("f_min") or t.get("f_max"):
             parts.append(f"corrects {t.get('f_min') or 'auto'} to {t.get('f_max') or 'auto'} Hz")
         if len(c["ways"]) > 1:
             parts.append("crossover " + " / ".join(f"{f:g}" for f in c["crossover"]["freqs"]) + " Hz")
         if config.sub(c):
-            parts.append(f"subwoofer from {c['sub']['crossover']:g} Hz")
+            xo_label = (f"auto ({self.design['sub']['crossover']:g} Hz)"
+                        if c["sub"].get("auto_crossover") and self.design and self.design.get("sub")
+                        else f"{c['sub']['crossover']:g} Hz")
+            parts.append(f"subwoofer from {xo_label}")
         n = design.count_changes(c)
         if n:
             parts.append(f"{n} change{'s' if n > 1 else ''} by hand")
@@ -339,12 +435,47 @@ class App:
 
     def _run(self, action, auto_apply):
         try:
+            fixed = action == "verify_fixed"
+            if fixed:
+                action = "verify"
             backend = sim.SimAudio(self.cfg, realtime=True) if self.demo else audio.Audio(self.cfg, cancel=self._cancel)
-            with engine.paused(self.cfg):
+            backend.live_correction = live.active_check(self, action)
+            if fixed:
+                status = engine.playback()
+                applied_dual = bool(
+                    self.design and (self.design.get("sub") or {}).get("device")
+                    and config.is_pipeline_backend(self.cfg["backend"]) and not self.unapplied()
+                    and self.cfg.get("correction")
+                )
+                if (not applied_dual or self.cfg["capture_loopback"] or not status
+                        or not status["enabled"] or status["mute"] or status["source"] != "pc"
+                        or any(e["status"] != "running" for e in status["engines"])):
+                    raise RuntimeError("Fixed level requires an applied, unmuted PC correction on both outputs.")
+                backend.live_correction = None
+                backend.test_gain = -21  # -24 dBFS peak with 3 dB cable headroom
+            if (fixed or backend.live_correction) and len(self.cfg["ways"]) > 1 and not self.state()["wiring_ok"]:
+                raise RuntimeError("Confirm driver wiring before verifying through live playback.")
+            use_continuous = (not self.demo and not fixed and not backend.live_correction
+                              and action in ("measure", "identify", "verify")
+                              and continuous.can_calibrate(self.cfg))
+            if (action == "verify" and not fixed and not self.demo and self.cfg["backend"] == "rust"
+                    and self.cfg["sub"].get("enabled") and self.cfg["sub"].get("device")
+                    and not self.cfg["capture_loopback"] and not use_continuous):
+                raise RuntimeError("Live verification unavailable. Apply the Native Rust correction, select PC, "
+                                   "unmute and check both outputs and volume before retrying.")
+            if use_continuous and action == "verify" and len(self.cfg["ways"]) > 1 and not self.state()["wiring_ok"]:
+                raise RuntimeError("Confirm driver wiring before verifying through live playback.")
+            ctx = (continuous.ContinuousCalibration(self.cfg, self._cancel) if use_continuous
+                   else nullcontext() if backend.live_correction
+                   else engine.paused(self.cfg))
+            cont_pids = None
+            with ctx as cont:
+                if use_continuous:
+                    cont_pids = list(cont.pids)
                 # the levels the last measurement found with this setup: the search starts near them
                 previous = self.meas.get("levels") if self.meas and self.meas.get("layout") == self.layout() else None
                 m = measure.Measurer(self.cfg, backend, self._progress, self._prompt, previous=previous,
-                                     cancel=self._cancel)
+                                     cancel=self._cancel, continuous_session=cont if use_continuous else None)
                 multi = len(self.cfg["ways"]) > 1
                 if action == "identify" or (multi and not self.state()["wiring_ok"]):
                     self._span = (0, 0.15 if action != "identify" else 1)
@@ -360,24 +491,31 @@ class App:
                 if action == "measure":
                     self._span = (0.15, 0.8)
                     meas = m.measure()
-                    meas["layout"] = self.layout()
-                    self.meas = meas
-                    self._save_measurement()  # (the demo's: in its own temporary folder)
-                    # changes by hand were made for the previous measurement; it is kept,
-                    # with them, in the saved corrections
-                    self.cfg["adjust"] = copy.deepcopy(config.DEFAULT["adjust"])
-                    self._save()
-                    self.settings_version += 1
-                    self.redesign()
+                    with self.lock:
+                        meas["layout"] = self.layout()
+                        self.meas = meas
+                        self._save_measurement()  # (the demo's: in its own temporary folder)
+                        # changes by hand were made for the previous measurement; it is kept,
+                        # with them, in the saved corrections
+                        self.cfg["adjust"] = copy.deepcopy(config.DEFAULT["adjust"])
+                        self._save()
+                        self.settings_version += 1
+                        self.redesign()
                 if action in ("measure", "verify"):
                     if self.design is None:
                         raise RuntimeError("Measure first.")
                     self._span = (0.8, 1.0) if action == "measure" else (0, 1)
-                    self.verify_irs = m.verify(self.design, self.meas["levels"])
-                    self.redesign(keep_verify=True)
+                    prev_irs = None
+                    with self.lock:
+                        if action == "verify" and self.verification and self.verification[0] == self._verification_key():
+                            prev_irs = self.verification[2]
+                    irs = m.verify(self.design, self.meas["levels"], previous_irs=prev_irs)
+                    with self.lock:
+                        self.redesign(verify_irs=irs, sweeps=m.verification_sweeps)
             result = "Wiring confirmed." if action == "identify" else "Done."
             if action == "measure":
-                result = "Measured and corrected. " + (self.apply() if auto_apply else "Press Apply to use it.")
+                kept = f" (engines {' / '.join(map(str, cont_pids))} stayed running)" if cont_pids else ""
+                result = f"Measured and corrected{kept}. " + (self.apply() if auto_apply else "Press Apply to use it.")
             self.job.update(result=result, progress=1)
         except measure.Cancelled:
             self.job["error"] = "Cancelled."
@@ -415,6 +553,12 @@ def make_handler(app):
             path = self.path.split("?")[0]
             if path == "/api/state":
                 return self._send(200, app.state())
+            if path.startswith("/api/verification/"):
+                try:
+                    previous = app.comparison(int(path.split("/")[-1]))
+                    return self._send(200, design.to_json(previous))
+                except Exception:
+                    return self._send(404, {"error": "Could not load this verification."})
             if path == "/api/design":
                 return self._send(200, design.to_json(app.design) if app.design else None)
             if path == "/logo.png":  # the browser tab's icon
@@ -452,6 +596,8 @@ def make_handler(app):
                 elif self.path == "/api/cancel":
                     app.cancel()
                 elif self.path == "/api/apply":
+                    if app.job["running"]:
+                        raise RuntimeError("Wait for the measurement to finish.")
                     message = app.apply()
                 elif self.path == "/api/bypass":
                     message = engine.bypass(app.cfg)

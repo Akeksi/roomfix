@@ -123,15 +123,28 @@ def envelope_peak(ir):
 def smooth(f_lin, power, f_out, octaves):
     """Fractional-octave smoothing of a power spectrum on a linear grid.
 
-    Returns mean power around each f_out within +-octaves/2 (octaves may be an
+    Weights bins by 1/f (= d(log f)) so each octave contributes equally, and
+    returns mean power around each f_out within +-octaves/2 (octaves may be an
     array for frequency-dependent smoothing).
     """
     df = f_lin[1] - f_lin[0]
-    cs = np.concatenate([[0.0], np.cumsum(power)])
+    w = np.zeros(len(power), dtype=float)
+    w[1:] = 1.0 / np.arange(1, len(power))
+    cs_wp = np.concatenate([[0.0], np.cumsum(w * power)])
+    cs_w = np.concatenate([[0.0], np.cumsum(w)])
     half = 2 ** (np.asarray(octaves) / 2)
-    lo = np.clip(np.floor(f_out / half / df).astype(int), 0, len(power) - 1)
+    lo = np.clip(np.floor(f_out / half / df).astype(int), 1, len(power) - 1)
     hi = np.clip(np.ceil(f_out * half / df).astype(int) + 1, lo + 1, len(power))
-    return (cs[hi] - cs[lo]) / (hi - lo)
+    return (cs_wp[hi] - cs_wp[lo]) / np.maximum(cs_w[hi] - cs_w[lo], 1e-30)
+
+
+def pole_radius(flt, fs):
+    """Maximum pole radius of a biquad filter (< 1.0 means strictly stable)."""
+    _, _, _, a1, a2 = coeffs(flt, fs)
+    disc = a1 * a1 - 4.0 * a2
+    if disc <= 0.0:
+        return float(np.sqrt(max(a2, 0.0)))
+    return float(0.5 * (abs(a1) + np.sqrt(disc)))
 
 
 def log_grid(f1=20.0, f2=20000.0, per_octave=24):

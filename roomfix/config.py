@@ -9,6 +9,12 @@ import time
 from pathlib import Path
 
 WAY_NAMES = {1: ["Full range"], 2: ["Woofer", "Tweeter"], 3: ["Woofer", "Midrange", "Tweeter"]}
+PIPELINE_BACKENDS = ("camilladsp", "rust")
+
+
+def is_pipeline_backend(backend):
+    """Whether `backend` uses RoomFix's YAML pipeline supervisor (CamillaDSP or Native Rust)."""
+    return backend in PIPELINE_BACKENDS
 
 DEFAULT = {
     "sample_rate": 48000,
@@ -20,6 +26,7 @@ DEFAULT = {
     "capture_device": "",           # where CamillaDSP picks up system audio
     "capture_loopback": False,
     "autostart": True,
+    "fast_level": False,            # skip quiet ramp: start level search at max_level_db
     "max_level_db": -12.0,          # hard ceiling for all test signals (dBFS)
     "positions": 1,
     "speakers": [
@@ -32,7 +39,7 @@ DEFAULT = {
     # one subwoofer for the bass of all speakers. device "" = a channel of the DAC above,
     # otherwise another output device (its different latency is measured and compensated).
     "sub": {"enabled": False, "device": "", "channel": 2, "crossover": 80.0,
-            "max_level_db": None},  # None = same test level limit as the speakers
+            "max_level_db": None, "timing_uncertainty_ms": None, "auto_crossover": False},  # None = auto
     # "TV App" source: what the TV's own apps play, from the TV's digital (S/PDIF) output
     # into an input of the PC. device "" = not used. speakers "roomfix": the same speakers
     # and subwoofer as the PC source play it, with the whole correction. speakers "tv": the
@@ -49,6 +56,7 @@ DEFAULT = {
         "max_cut": 12.0,
         "f_min": None,              # correction range, None = detect from the speaker
         "f_max": None,
+        "natural_hf": False,        # >400 Hz: match speakers smoothly, keep natural treble
         "n_filters": 12,
     },
     # changes by hand on top of the measured values: {"gain": dB, "delay_ms": ms, "invert":
@@ -282,8 +290,16 @@ def validate(cfg, n_out=None, n_sub=None):
             errors.append("Subwoofer crossover must be between 30 and 300 Hz.")
         if s["max_level_db"] is not None and not -60 <= s["max_level_db"] <= 0:
             errors.append("Maximum subwoofer test level must be between -60 and 0 dBFS.")
-        if cfg["backend"] != "camilladsp":
-            errors.append("A subwoofer requires the CamillaDSP engine.")
+        if s.get("timing_uncertainty_ms") is not None:
+            try:
+                unc = float(s["timing_uncertainty_ms"])
+            except (TypeError, ValueError):
+                errors.append("Subwoofer timing uncertainty must be a number in milliseconds.")
+            else:
+                if not 0.0 <= unc <= 5.0:
+                    errors.append("Subwoofer timing uncertainty must be between 0 and 5 ms.")
+        if not is_pipeline_backend(cfg["backend"]):
+            errors.append("A subwoofer requires the RoomFix Rust or CamillaDSP engine.")
         elif sub_device(cfg) and not cfg["capture_device"]:
             errors.append("Select the system audio source: it is needed to measure the delay "
                           "between the two output devices.")
@@ -316,8 +332,10 @@ def validate(cfg, n_out=None, n_sub=None):
                               f"safe limit of {way['min_freq']:g} Hz.")
     if xo["slope"] not in ("LR2", "LR4", "LR8"):
         errors.append("Unknown crossover slope.")
-    if n > 1 and cfg["backend"] != "camilladsp":
-        errors.append("Active crossovers require the CamillaDSP engine: if Equalizer APO ever "
+    if cfg.get("backend") not in ("camilladsp", "rust", "equalizerapo"):
+        errors.append(f"Unknown playback engine: {cfg.get('backend')!r}.")
+    if n > 1 and not is_pipeline_backend(cfg["backend"]):
+        errors.append("Active crossovers require the RoomFix Rust or CamillaDSP engine: if Equalizer APO ever "
                       "fails to load, drivers would receive an unfiltered signal.")
     if not -60 <= cfg["max_level_db"] <= 0:
         errors.append("Maximum test level must be between -60 and 0 dBFS.")

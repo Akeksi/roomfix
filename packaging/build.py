@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from roomfix import __version__, logo  # noqa: E402
+from roomfix import __version__, logo, tray  # noqa: E402
 
 VERSION_INFO = """VSVersionInfo(
   ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=0x3f, flags=0x0, OS=0x40004,
@@ -49,9 +49,17 @@ def iscc():
 
 def main():
     build, dist = ROOT / "build", ROOT / "dist"
+    subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT / "native", check=True)
+    monitor = ROOT / "native/target/release/roomfix_monitor.dll"
     build.mkdir(exist_ok=True)
     icon = build / "roomfix.ico"
     icon.write_bytes(logo.ico())
+    icons = build / "icons"
+    icons.mkdir(exist_ok=True)
+    for state in tray.COLORS:
+        (icons / f"icon_{state}.ico").write_bytes(tray.icon_file(state, sizes=(16, 20, 24, 28, 32, 36, 40, 48, 64)))
+    for size in (192, 512):
+        (icons / f"icon-{size}.png").write_bytes(logo.png(size, full=True))
     numbers = tuple(int(n) for n in __version__.split(".")[:4])
     numbers += (0,) * (4 - len(numbers))
     (build / "version.txt").write_text(VERSION_INFO.format(numbers=numbers, version=__version__), encoding="utf-8")
@@ -60,6 +68,8 @@ def main():
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--name", "roomfix",
         "--icon", str(icon), "--version-file", str(build / "version.txt"),
         "--add-data", f"{ROOT / 'roomfix' / 'web'}{os.pathsep}roomfix/web",
+        "--add-data", f"{icons}{os.pathsep}roomfix/icons",
+        "--add-binary", f"{monitor}{os.pathsep}.",
         "--collect-all", "sounddevice", "--collect-all", "_sounddevice_data",
         "--distpath", str(dist), "--workpath", str(build / "pyinstaller"), "--specpath", str(build),
         str(ROOT / "run.py"),

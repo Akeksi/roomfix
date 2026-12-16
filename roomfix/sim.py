@@ -121,7 +121,7 @@ class SimAudio:
         self._mic(out * self.windows_volume[other], device, rec, int(self.rng.integers(1500, 6000)))
         return rec + self._noise(len(rec))
 
-    def system_playrec(self, configs, outs, extra=1.0, settle=False):
+    def system_playrec(self, configs, outs, extra=1.0, settle=False, on_wait=None, on_sweep=None):
         """Play through simulated playback engines, one per output device.
 
         Each engine adds its own latency. One that has just started (settle=False) still
@@ -130,6 +130,8 @@ class SimAudio:
         surplus = {dev: 0 if settle else int(self.rng.integers(-250, 250)) for dev, _ in configs}
         recs = []
         for out in outs:
+            if on_sweep:
+                on_sweep(len(recs))
             if self.realtime:
                 time.sleep(len(out) / self.fs / 3)
             rec = np.zeros(len(out) + int(extra * self.fs))
@@ -139,4 +141,5 @@ class SimAudio:
                 (self.history_other if i else self.history).append(played.copy())
                 self._mic(played, dev, rec, cable + int(self.engine_latency_ms[i] * self.fs / 1000) + surplus[dev])
             recs.append(rec + self._noise(len(rec)))
-        return recs, {dev: engine.TARGET_LEVEL + extra_samples for dev, extra_samples in surplus.items()}
+        buffers = {dev: engine.TARGET_LEVEL + extra_samples for dev, extra_samples in surplus.items()}
+        return recs, [{"before": buffers.copy(), "after": buffers.copy()} for _ in recs]

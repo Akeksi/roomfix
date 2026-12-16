@@ -21,6 +21,7 @@ class Proc:
     def __init__(self):
         self.code = None
         self.hung = False  # the process lives, but answers nothing
+        self.pid = id(self)
 
     def poll(self):
         return self.code
@@ -100,6 +101,103 @@ def setup(tmp_path, monkeypatch, devices=("LG TV (HDMI)", "USB DAC")):
 
 def statuses(sup):
     return [e["status"] for e in sup.status()["engines"]]
+
+
+@pytest.mark.parametrize("devices, old_period, expected", [
+    (("Main", "Sub"), 1, engine.DUAL_ADJUST_PERIOD),
+    (("Main", "Sub"), 2, engine.DUAL_ADJUST_PERIOD),
+    (("Main", "Sub"), 3, engine.DUAL_ADJUST_PERIOD),
+    (("Main",), 2, 2),
+])
+def test_legacy_period_on_start_and_preset_reload(tmp_path, monkeypatch, devices, old_period, expected):
+    world, sup = setup(tmp_path, monkeypatch, devices)
+    for startup in (True, False):
+        for path in sup.files:
+            conf = yaml.safe_load(path.read_text())
+            conf["title"] = "roomfix"
+            conf["devices"].update(adjust_period=old_period, target_level=1024, enable_rate_adjust=True)
+            path.write_text(yaml.safe_dump(conf))
+        if startup:
+            world.run(sup, 3)
+        else:
+            sup.reload(files=sup.files)
+        for path in sup.files:
+            assert yaml.safe_load(path.read_text())["devices"]["adjust_period"] == expected
+
+
+def test_buffer_window_resets_on_missing_data_and_rejects_overshoot():
+    window = engine.BufferWindow()
+    for delta in [460, 412, 126, 40, 4, -10, -31, -71, -82]:
+        assert not window.update([1024, 1024 + delta])
+    for _ in range(4):
+        assert not window.update([1024, 1024])
+    assert not window.update([None, 1024])
+    for _ in range(4):
+        assert not window.update([1024, 1024])
+    assert window.update([1024, 1024])
+    assert not window.update([1170, 1170])
+
+
+def test_verification_tolerates_one_jittery_reading_and_shows_progress(monkeypatch):
+    session = engine.session([])
+    readings = iter([(1021, 1013), (1012, 1003), (977, 965), (977, 943), (1002, 977)])
+    session.buffers = lambda: dict(zip(("TV", "USB"), next(readings)))
+    elapsed = 0
+
+    def wait(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))
+    progress = []
+    assert session.settle(on_wait=lambda *args: progress.append(args))
+    assert progress[-1] == (4, 90, [977, 943])
+    assert elapsed == 5
+
+
+@pytest.mark.parametrize("gaps", [
+    [45, -45, 45, -45, 45],  # alternating errors
+    [40, 30, 20, 10, 0],     # still converging
+    [0, 0, 0, 0, 55],        # latest reading out of tolerance
+    [0, 0, 180, 0, 0],       # major discontinuity
+    [52, 52, 0, 0, 0],       # repeated offsets
+])
+def test_verification_rejects_unstable_window(gaps):
+    window = engine.BufferWindow()
+    for gap in gaps:
+        assert not window.update([1024, 1024 + gap])
+
+
+def test_timing_history_expires_outliers_and_resets_on_missing_data():
+    from roomfix.monitor import TimingHistory
+    history = TimingHistory()
+    for now in range(21):
+        stats = history.update(now, {"buffer_difference_ms": -5 if now == 0 else -0.5,
+                                     "outputs": [{"rate_ppm": now}, {"rate_ppm": -now}]})
+    assert stats == {"seconds": 20, "count": 21, "gap_p95_ms": 0.5, "mean_rate_ppm": [10, -10]}
+    assert history.update(90, {"buffer_difference_ms": 0, "outputs": [{"rate_ppm": 0}] * 2}) is None
+    assert len(history.rows) == 1
+    assert history.update(91, None) is None and not history.rows
+
+
+def test_monitor_tracks_buffer_difference_and_invalidates_restarted_pair(tmp_path, monkeypatch):
+    from roomfix import monitor
+
+    world, sup = setup(tmp_path, monkeypatch)
+    world.run(sup, 3)
+    outputs = monitor.pair(sup)
+    samples = [monitor.Reading(1000, 0.99999), monitor.Reading(1048, 1.00002)]
+    reading = monitor.read_pair(outputs, lambda slot, port: samples[slot])
+    assert reading["buffer_difference_ms"] == 1
+    assert [r["rate_ppm"] for r in reading["outputs"]] == [-10, 20]
+    sup.timing = (outputs, dict(reading, timestamp=time.time()))
+    assert sup.status()["timing"]["buffer_difference_ms"] == 1
+    sup.engines[0].proc.code = 1
+    world.run(sup, 6)
+    assert statuses(sup) == ["running", "running"]
+    assert sup.status()["timing"] is None
+    assert monitor.read_pair(outputs, lambda slot, port: monitor.Reading()) is None
 
 
 SPDIF = "SPDIF In (2–Sound BlasterX G5)"  # as Windows names it: with an en dash
@@ -1265,3 +1363,413 @@ def test_check_update_reports_newer_and_current_versions(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_open("v" + server.__version__))
     res = server.check_update()
     assert res["update"] is False and "Up to date" in res["message"]
+
+
+def test_reload_mutes_and_reports_clipped_samples(tmp_path, monkeypatch):
+    world, sup = setup(tmp_path, monkeypatch)
+    events = []
+    orig_ask = world.ask
+
+    def spy_ask(port, cmd):
+        events.append((port, cmd))
+        if cmd == "GetClippedSamples":
+            return {"result": "Ok", "value": 17}
+        return orig_ask(port, cmd)
+
+    sup.ask = spy_ask
+    world.run(sup, 3)
+    assert sup.status()["engines"][0]["clipped"] == 17
+    events.clear()
+    sup.reload()
+    cmds = [cmd for _, cmd in events]
+    assert {"SetMute": True} in cmds and "Reload" in cmds and {"SetMute": False} in cmds
+    assert cmds.index({"SetMute": True}) < cmds.index("Reload") < cmds.index({"SetMute": False})
+    assert sup.status()["engines"][0]["clipped"] == 0
+
+
+def test_session_settle_stable_only(monkeypatch):
+    sess = engine.session([])
+    sess.ports = {"DAC1": 1, "DAC2": 2}
+    # Startup can look steady between rate adjustments despite a large relative delay.
+    seq = iter([362, 362, 376, 376, 348, 302, 162, 70, 19, -3, 8, -8, -30, -32, -31, -24])
+    sess.buffers = lambda: {"DAC1": 1100, "DAC2": 1100 + next(seq)}
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    assert sess.settle(timeout=5.0, stable_only=True) is True
+    assert next(seq, None) is None
+
+
+@pytest.mark.parametrize(("settle", "sub_buffer", "expected"), [
+    (True, None, "playback buffers near 1024 samples"),
+    ("stable", 0, "steady playback buffers"),
+])
+def test_dual_output_measurement_skips_sweep_when_buffers_do_not_settle(monkeypatch, settle, sub_buffer, expected):
+    from types import SimpleNamespace
+    from roomfix.audio import Audio
+
+    stops = []
+    ticks = iter([0.0, 0.0, 1.0, 2.0, 90.0])
+    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(engine.session, "__enter__", lambda self: self)
+    monkeypatch.setattr(engine.session, "__exit__", lambda self, *exc: stops.append(True))
+    monkeypatch.setattr(engine.session, "buffers", lambda self: {"Speakers": 1024, "Sub": sub_buffer})
+    audio = SimpleNamespace(system_output=lambda: "VB-CABLE", cancel=None,
+                            playrec=lambda *args: pytest.fail("Played a sweep before the buffers settled"))
+
+    with pytest.raises(TimeoutError, match=expected) as exc:
+        Audio.system_playrec(audio, [], [object()], settle=settle)
+
+    assert "Speakers: 1024 samples" in str(exc.value)
+    assert ("Sub: no reading" if sub_buffer is None else "Sub: 0 samples") in str(exc.value)
+    assert stops == [True]
+
+
+def test_runaway_rate_watchdog_recovers_only_wedged_engine_with_cooldown(tmp_path, monkeypatch):
+    """If one CamillaDSP engine gets trapped in a -5000 ppm underrun limit cycle, the
+    supervisor restarts ONLY that engine while leaving the healthy engine untouched,
+    ignoring startup warmup, brief recoverable spikes, active verifications, and cooldown."""
+    from roomfix import monitor
+    world, sup = setup(tmp_path, monkeypatch)
+    world.run(sup, 2)  # starts both engines cleanly at t = 0..2
+    main_eng, sub_eng = sup.engines
+    main_proc_0, sub_proc_0 = main_eng.proc, sub_eng.proc
+    assert main_eng.status == "running" and sub_eng.status == "running"
+
+    def feed_timing(main_s, main_ppm, sub_s, sub_ppm):
+        pair = monitor.pair(sup)
+        sup.timing = (pair, {
+            "timestamp": time.time(),
+            "outputs": [
+                {"device": main_eng.device, "samples": main_s, "rate_ppm": main_ppm},
+                {"device": sub_eng.device, "samples": sub_s, "rate_ppm": sub_ppm},
+            ],
+        })
+
+    # 1. During warmup (< 30 s): high startup rate_ppm must NOT trigger recovery
+    world.now = 10.0
+    for dt in range(0, 16, 2):
+        world.now = 10.0 + dt
+        feed_timing(1600, -4500.0, 1500, -4500.0)
+        sup.check()
+    assert main_eng.proc is main_proc_0 and sub_eng.proc is sub_proc_0
+
+    # 2. After warmup, a brief recoverable spike (14 s at -5000 ppm on high buffer) clears without restart
+    world.now = 50.0
+    feed_timing(1024, 15.0, 1024, 12.0)
+    sup.check()
+    for dt in range(0, 15, 2):
+        world.now = 52.0 + dt
+        feed_timing(3500, -5000.0, 1020, 20.0)
+        sup.check()
+    world.now = 68.0
+    feed_timing(1010, -50.0, 1020, 10.0)
+    sup.check()
+    assert main_eng.proc is main_proc_0 and sub_eng.proc is sub_proc_0
+
+    # 3. Wrong-sign underrun limit cycle (samples < 1024 while commanding -5000 ppm) restarts ONLY main after 8 s
+    world.now = 100.0
+    feed_timing(500, -5000.0, 1018, 25.0)
+    sup.check()
+    assert main_eng.proc is main_proc_0
+    world.now = 109.0  # > 8 s later, still wedged on main; sub is healthy
+    feed_timing(450, -5000.0, 1022, 15.0)
+    sup.check()
+    assert main_eng.proc is not main_proc_0  # main was restarted cleanly!
+    assert sub_eng.proc is sub_proc_0        # healthy sub engine was untouched!
+
+    # 4. Cooldown (90 s): even if main is forced past warmup, no immediate re-restart inside cooldown
+    main_proc_1 = main_eng.proc
+    main_eng.status = "running"
+    main_eng.started = world.now - 40.0
+    world.now = 140.0
+    feed_timing(400, -5000.0, 1020, 10.0)
+    sup.check()
+    world.now = 165.0
+    feed_timing(400, -5000.0, 1020, 10.0)
+    sup.check()
+    assert main_eng.proc is main_proc_1
+
+    # 5. Active verification guard: never restart while a verification reservation is active
+    world.now = 260.0  # past 90 s cooldown
+    sup._verification = {"until": world.now + 30.0}
+    feed_timing(400, -5000.0, 1020, 10.0)
+    sup.check()
+    world.now = 285.0
+    feed_timing(400, -5000.0, 1020, 10.0)
+    sup.check()
+    assert main_eng.proc is main_proc_1
+    sup._verification = None
+
+    # 6. Once verification ends and saturation persists >= 20 s (high buffer stuck), recovers main alone
+    world.now = 300.0
+    feed_timing(6600, -5000.0, 1020, 10.0)
+    sup.check()
+    world.now = 321.0
+    feed_timing(6500, -5000.0, 1020, 10.0)
+    sup.check()
+    assert main_eng.proc is not main_proc_1
+    assert sub_eng.proc is sub_proc_0
+
+
+def test_dual_adjust_period_always_on_vs_temp_fallback(tmp_path, monkeypatch):
+    """Always-on dual-DAC configs use adjust_period=10 s to integrate out packet-size noise,
+    while cold temporary fallback engines (sync_configs / engine.session) use 2 s for fast settle."""
+    import copy
+    from roomfix import config, design, measure, sim
+
+    assert engine.DUAL_ADJUST_PERIOD == 10
+    assert engine.SYNC_ADJUST_PERIOD == 2
+
+    cfg = copy.deepcopy(config.demo())
+    cfg["capture_device"] = "CABLE Output"
+    cfg["sub"] = {"enabled": True, "device": "Sub USB DAC", "channel": 0, "crossover": 100.0, "max_level_db": -12.0}
+    audio = sim.SimAudio(cfg)
+    meas = measure.Measurer(cfg, audio).measure()
+    des = design.design(cfg, meas)
+    ch = {cfg["output_device"]: 4, "Sub USB DAC": 2, "CABLE Output": 2}
+
+    # Always-on playback configs -> DUAL_ADJUST_PERIOD (10 s)
+    playback = engine.camilladsp_configs(cfg, des, ch)
+    assert len(playback) == 2
+    for _, conf in playback:
+        assert conf["devices"]["adjust_period"] == engine.DUAL_ADJUST_PERIOD == 10
+
+    # Cold temporary sync configs -> SYNC_ADJUST_PERIOD (2 s)
+    m = measure.Measurer(cfg, audio)
+    sync_cfgs = engine.sync_configs(cfg, m.ref, m.sub, -20.0, -20.0, ch)
+    assert len(sync_cfgs) == 2
+    for _, conf in sync_cfgs:
+        assert conf["devices"]["adjust_period"] == engine.SYNC_ADJUST_PERIOD == 2
+
+    # engine.session converts 10 s -> 2 s only in temporary measure_*.yml files without mutating playback
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    monkeypatch.setattr(engine, "_download", lambda: None)
+    monkeypatch.setattr(engine, "camilla_stop", lambda: None)
+    written = []
+
+    def fake_start(files, ports, **kw):
+        for path in files:
+            written.append(path.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(engine, "camilla_start", fake_start)
+    with engine.session(playback):
+        pass
+    assert len(written) == 2
+    for raw in written:
+        assert yaml.safe_load(raw)["devices"]["adjust_period"] == engine.SYNC_ADJUST_PERIOD == 2
+    # Original playback dicts remain at 10 s
+    for _, conf in playback:
+        assert conf["devices"]["adjust_period"] == engine.DUAL_ADJUST_PERIOD == 10
+
+
+def test_calibration_reservation_and_failsafe_reload(tmp_path, monkeypatch):
+    """Supervisor `mode='calibrate'` allows unapplied edits, blocks volume raises, rejects
+    mismatched devices or muted playback, and automatically reloads PC engines from disk if
+    the reservation expires without a clean end."""
+    world, sup = setup(tmp_path, monkeypatch)
+    world.run(sup, 3)
+    sup.set_volume(value=-20)
+    procs = [e.proc for e in sup.engines]
+
+    # Rejects mismatched devices
+    with pytest.raises(ValueError, match="differ from Setup"):
+        sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "Other DAC"]})
+
+    # Rejects muted playback
+    sup.set_mute(True)
+    with pytest.raises(ValueError, match="unmute"):
+        sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "USB DAC"]})
+    sup.set_mute(False)
+
+    # Succeeds even when no active correction id is present (unapplied designs/full calibration)
+    rep = sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "USB DAC"]})
+    token = rep["token"]
+    assert rep["volume"] == -20.0
+    assert [o["device"] for o in rep["outputs"]] == ["LG TV (HDMI)", "USB DAC"]
+
+    # Volume increases are silently blocked while calibrating (never raise volume!)
+    assert sup.set_volume(value=-10)["volume"] == -20.0
+    assert sup.set_volume(delta=2)["volume"] == -20.0
+    assert sup.volume == -20.0
+
+    # Heartbeat check keeps reservation alive without reloading
+    world.now += 5.0
+    chk = sup.verification({"action": "check", "mode": "calibrate", "token": token})
+    assert chk["volume"] == -20.0
+
+    # Clean end clears reservation without forcing a disk reload
+    world.reloaded.clear()
+    sup.verification({"action": "end", "mode": "calibrate", "token": token})
+    assert sup._verification is None
+    assert world.reloaded == []
+
+    # Crash/timeout failsafe: begin again and let 10 s reservation expire without calling "end"
+    sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "USB DAC"]})
+    world.reloaded.clear()
+    world.now += 15.0
+    sup.check()
+    assert sup._verification is None
+    assert sorted(world.reloaded) == sorted([e.port for e in sup.engines])
+    assert [e.proc for e in sup.engines] == procs  # engines stayed running, never restarted!
+
+    # Lowering volume interrupts an active calibration and triggers failsafe reload too
+    sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "USB DAC"]})
+    world.reloaded.clear()
+    assert sup.set_volume(value=-26)["volume"] == -26.0
+    sup.check()
+    assert sup._verification is None
+    assert sorted(world.reloaded) == sorted([e.port for e in sup.engines])
+    assert [e.proc for e in sup.engines] == procs
+
+
+def test_native_rust_supervisor_lifecycle_hot_reload_and_pll_telemetry(tmp_path, monkeypatch):
+    """Verify Supervisor running `engine_backend='rust'` starts one unified multi-DAC engine,
+    reports hardware-clock PLL telemetry via monitor.read_pair, hot-reloads in-place without
+    changing pair identity, supports /api/native_route swaps + failsafe reload, and loads
+    existing CamillaDSP-saved presets seamlessly."""
+    import copy
+    from roomfix import corrections, monitor
+
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    files = []
+    for i, dev in enumerate(("LG TV (HDMI)", "USB DAC")):
+        p = tmp_path / ("camilladsp.yml" if i == 0 else f"camilladsp_{i + 1}.yml")
+        p.write_text(yaml.safe_dump({
+            "title": "roomfix",
+            "devices": {
+                "samplerate": 48000, "target_level": 1024,
+                "capture": {"type": "Wasapi", "channels": 2, "device": "CABLE Output"},
+                "playback": {"type": "Wasapi", "channels": 2, "device": dev, "exclusive": True},
+            },
+            "mixers": {"in": {"channels": {"in": 2, "out": 2}, "mapping": []}},
+            "filters": {},
+            "pipeline": [{"type": "Mixer", "name": "in"}],
+        }), encoding="utf-8")
+        files.append(p)
+
+    state = {"running": False, "gen": 0, "vol": -20.0, "mute": False, "confs": [], "swaps": [], "starts": 0}
+
+    def fake_start(spec):
+        state["starts"] += 1
+        same = state["running"] and [o["device"] for o in state["confs"]] == [o["device"] for o in spec["outputs"]]
+        state["running"] = True
+        if not same:
+            state["gen"] += 1
+        state["vol"] = spec["volume_db"]
+        state["mute"] = spec["mute"]
+        state["confs"] = spec["outputs"]
+        return 1 if same else 0
+
+    def fake_swap(slot, conf):
+        state["swaps"].append((slot, conf))
+        state["confs"][slot]["config"] = conf
+        return True
+
+    def fake_vol(v, m):
+        state["vol"], state["mute"] = v, bool(m)
+        return True
+
+    def fake_status():
+        if not state["running"]:
+            return {"running": False, "generation": state["gen"], "outputs": []}
+        return {
+            "running": True, "generation": state["gen"], "pid": 7777, "samplerate": 48000,
+            "volume_db": state["vol"], "mute": state["mute"],
+            "capture": {"device": "CABLE Output", "status": "running", "detail": "", "peak_db": -30.0,
+                        "drift_ppm": 0.0, "clock_locked": True},
+            "outputs": [
+                {
+                    "slot": i, "device": o["device"], "status": "running", "detail": "",
+                    "format": "I24In32 48000Hz exclusive (480f)",
+                    "samples": 1024.0 + (0.2 if i == 1 else 0.0),
+                    "rate_ppm": 17.92 if i == 0 else 17.76,
+                    "hw_drift_ppm": 17.92 if i == 0 else 17.76,
+                    "phase_trim_ppm": 0.0, "clock_valid": True, "clipped": 0,
+                    "config_json": json.dumps(o["config"]),
+                }
+                for i, o in enumerate(state["confs"])
+            ],
+        }
+
+    def fake_stop():
+        state["running"] = False
+
+    now = [0.0]
+    sup = supervisor.Supervisor(
+        files,
+        outputs=lambda: ["LG TV (HDMI)", "USB DAC"],
+        inputs=lambda: ["CABLE Output"],
+        clock=lambda: now[0],
+        engine_backend="rust",
+        native_api=(fake_start, fake_swap, fake_vol, fake_status, fake_stop),
+    )
+    sup.check()
+    st = sup.status()
+    assert st["engine_backend"] == "rust"
+    assert [e["status"] for e in st["engines"]] == ["running", "running"]
+    assert all("I24In32" in e.get("format", "") for e in st["engines"])
+
+    # monitor.pair + monitor.read_pair expose Kalman PLL telemetry cleanly
+    p0 = monitor.pair(sup)
+    assert p0 is not None and len(p0) == 2
+    reading = monitor.read_pair(p0, lambda *_: pytest.fail("WebSocket sample must not be called"))
+    assert reading["engine_backend"] == "rust"
+    assert reading["outputs"][0]["hw_drift_ppm"] == 17.92
+    assert reading["outputs"][1]["clock_valid"] is True
+    assert abs(reading["buffer_difference_ms"] - 0.004) < 0.002
+
+    # Native supervision learns from hardware telemetry across polling rounds.
+    for _ in range(181):
+        now[0] += 1
+        sup.check()
+    assert sup.status()["engines"][0]["saved_ppm"] == 17.92
+
+    # Atomic volume update reaches native engine directly
+    sup.set_volume(value=-24.0)
+    assert state["vol"] == -24.0 and state["mute"] is False
+
+    # Hot-reload keeps same generation so pair identity never resets!
+    sup.reload()
+    assert state["gen"] == 1
+    assert monitor.pair(sup) == p0
+    assert state["confs"][1]["clock_seed"]["ppm"] == 17.76
+
+    # Calibration reservation + native_route get / buffers / swap + failsafe reload
+    rep = sup.verification({"action": "begin", "mode": "calibrate", "devices": ["LG TV (HDMI)", "USB DAC"]})
+    tok = rep["token"]
+    assert rep["engine_backend"] == "rust"
+    got = sup.native_route({"action": "get", "token": tok})
+    assert len(got["outputs"]) == 2
+    bufs = sup.native_route({"action": "buffers", "token": tok})["buffers"]
+    assert bufs["LG TV (HDMI)"] == 1024.0
+    reading = sup.native_route({"action": "reading", "token": tok})["reading"]
+    assert reading["buffer_difference_ms"] == 0.004
+    assert reading["outputs"][1]["rate_ppm"] == 17.76
+    swapped_conf = copy.deepcopy(got["outputs"][0]["config"])
+    swapped_conf["title"] = "roomfix measurement route"
+    assert sup.native_route({"action": "swap", "token": tok, "configs": {"LG TV (HDMI)": swapped_conf}}) == {"ok": True}
+    assert len(state["swaps"]) == 1
+
+    # Expired reservation triggers automatic on-disk reload in sup.check()
+    starts_before = state["starts"]
+    now[0] += 15.0
+    sup.check()
+    assert sup._verification is None
+    assert state["starts"] == starts_before + 1
+    assert state["gen"] == 1  # hot-reloaded without restarting streams!
+
+    # Restarting the shared native host must not stop it again for slot 1.
+    starts_before = state["starts"]
+    sup.restart()
+    sup.check()
+    assert state["running"] and state["gen"] == 2
+    assert state["starts"] == starts_before + 1
+    assert [o["clock_seed"]["ppm"] for o in state["confs"]] == [17.92, 17.76]
+    assert monitor.pair(sup) != p0
+    sup.check()
+    assert state["starts"] == starts_before + 1
+
+    # Existing CamillaDSP preset is seamlessly usable under backend="rust"
+    cid = corrections.record(files, settings={"target": {}}, name="Saved Camilla preset")
+    assert corrections.use(cid, backend="rust")["name"] == "Saved Camilla preset"
+    sup.stop()
+    assert state["running"] is False

@@ -1,0 +1,578 @@
+"""Measurement quality, discontinuity and repeatability diagnostics.
+
+Detects unreliable sweeps and impulse responses without misclassifying normal
+room acoustics or speaker internal DSP group delay as clock drift:
+
+- Microphone clipping and flat-top saturation.
+- Broadband and passband signal-to-noise ratio.
+- Audio dropouts and silent stream discontinuities (e.g. a dropped 10 ms WASAPI
+  packet mid-sweep that PortAudio does not report as an xrun).
+- Timing-reference confidence and competing early/late reflections.
+- Frequency-dependent timing discrepancies across bands, distinguishing:
+  * recording anchor shifts (all bands shift uniformly),
+  * subwoofer-vs-speaker timing shifts (sub band shifts while mid/treble align),
+  * mid-sweep stream discontinuities (both bass and lower-mid jump together by ~10 ms).
+- Multi-position outlier / unreliable-position detection so bad positions are
+  excluded from optimization when healthy positions exist.
+"""
+import numpy as np
+from scipy import signal
+
+from . import dsp
+
+BANDS = (
+    ("30-100 Hz", 30.0, 100.0),
+    ("100-220 Hz", 100.0, 220.0),
+    ("220-500 Hz", 220.0, 500.0),
+    ("500-1500 Hz", 500.0, 1500.0),
+    ("1500-6000 Hz", 1500.0, 6000.0),
+)
+
+
+def _bandpass(x, lo, hi, fs, order=4):
+    nyq = 0.5 * fs
+    lo_c = max(5.0, min(lo, nyq * 0.9))
+    hi_c = min(hi, nyq * 0.95)
+    if hi_c <= lo_c * 1.05:
+        return np.zeros_like(x, dtype=float)
+    sos = signal.butter(order, [lo_c, hi_c], "bandpass", fs=fs, output="sos")
+    return signal.sosfiltfilt(sos, np.asarray(x, dtype=float))
+
+
+def analyze_timing_reference(rec_head, probe, fs):
+    """Evaluate matched-filter arrival and confidence of a timing chirp.
+
+    Prefers the earliest distinct direct arrival (within 20 ms before the global
+    envelope maximum) when it exceeds both 35% of the strongest reflection peak and
+    20 dB above the noise floor, preventing late room reflections from shifting the
+    impulse timeline or masquerading as direct sound.
+    """
+    rec_head = np.asarray(rec_head, dtype=float)
+    probe = np.asarray(probe, dtype=float)
+    if len(rec_head) < len(probe) + 4:
+        return {"arrival": 0.0, "snr_db": 0.0, "confident": False, "secondary_ratio": 1.0,
+                "early_peak_ms": None, "late_reflection_ms": None, "selected_direct": False,
+                "warning": "Timing reference recording too short."}
+    env = np.abs(signal.hilbert(signal.fftconvolve(rec_head, probe[::-1], mode="valid")))
+    k_max = int(np.argmax(env))
+    peak_max = float(env[k_max])
+    med = float(np.median(env)) + 1e-12
+    peak_snr_db = float(dsp.db(peak_max / med))
+
+    span = int(round(0.020 * fs))
+    excl = max(1, int(round(0.0012 * fs)))
+
+    # Search before the global maximum for a genuine earlier direct wavefront
+    k = k_max
+    switched_to_direct = False
+    lo_pre = max(0, k_max - span)
+    if peak_snr_db >= 18.0 and k_max > excl + lo_pre:
+        pre = env[lo_pre:k_max - excl]
+        if len(pre):
+            cands = signal.find_peaks(pre, height=max(0.35 * peak_max, 10.0 * med), distance=excl)[0]
+            for c in cands:
+                cand = lo_pre + int(c)
+                if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
+                    k = cand
+                    switched_to_direct = True
+                    break
+
+    selected_peak = float(env[k])
+    snr_db = float(dsp.db(selected_peak / med))
+    arrival = float(k + dsp._parabola(env, k))
+
+    # Evaluate strongest competing peak within +-20 ms of the chosen direct arrival
+    lo = max(0, k - span)
+    hi = min(len(env), k + span + 1)
+    region = env[lo:hi].copy()
+    c_lo = max(0, (k - excl) - lo)
+    c_hi = min(len(region), (k + excl + 1) - lo)
+    region[c_lo:c_hi] = 0.0
+    if len(region):
+        comp_rel = int(np.argmax(region))
+        comp_val = float(region[comp_rel])
+        comp_idx = lo + comp_rel
+        secondary_ratio = float(comp_val / max(selected_peak, 1e-12))
+    else:
+        comp_idx = k
+        secondary_ratio = 0.0
+
+    early_peak_ms = round((k - comp_idx) * 1000.0 / fs, 2) if comp_idx < k and secondary_ratio >= 0.50 else None
+    late_reflection_ms = round((comp_idx - k) * 1000.0 / fs, 2) if comp_idx > k and secondary_ratio >= 0.70 else None
+
+    warning = None
+    confident = snr_db >= 18.0
+    if snr_db < 18.0:
+        warning = f"Low timing-reference SNR ({snr_db:.1f} dB)."
+    elif switched_to_direct:
+        lag_ms = (k_max - k) * 1000.0 / fs
+        marginal = (selected_peak < 0.45 * peak_max) or (snr_db < 25.0)
+        confident = not marginal
+        if secondary_ratio >= 0.90 or marginal:
+            warning = (f"Timing reference locked onto earlier direct arrival "
+                       f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
+    elif early_peak_ms is not None and secondary_ratio >= 0.70:
+        confident = False
+        warning = (f"Timing reference has a competing earlier arrival ({early_peak_ms:.1f} ms earlier, "
+                   f"{secondary_ratio * 100:.0f}% of peak); speaker delay may be sensitive to reflections.")
+    elif secondary_ratio >= 0.85:
+        lag = f"{late_reflection_ms:.1f} ms later, " if late_reflection_ms is not None else ""
+        warning = (f"Timing reference has a strong competing reflection ({lag}{secondary_ratio * 100:.0f}% of peak).")
+
+    return {
+        "arrival": arrival,
+        "snr_db": round(snr_db, 1),
+        "secondary_ratio": round(secondary_ratio, 3),
+        "early_peak_ms": early_peak_ms,
+        "late_reflection_ms": late_reflection_ms,
+        "selected_direct": bool(switched_to_direct),
+        "confident": bool(confident),
+        "warning": warning,
+    }
+
+
+def detect_clipping(rec):
+    """Detect microphone clipping and flat-top saturation in a raw recording."""
+    x = np.abs(np.asarray(rec, dtype=float))
+    if not len(x):
+        return {"peak": 0.0, "clipped": False, "clipped_samples": 0, "flat_top_run": 0}
+    peak = float(np.max(x))
+    clipped_mask = x >= 0.95
+    clipped_samples = int(np.sum(clipped_mask))
+    # Longest run of consecutive samples near full scale (>= 0.98)
+    sat = x >= 0.98
+    flat_top_run = 0
+    if np.any(sat):
+        padded = np.concatenate([[0], sat.astype(np.int8), [0]])
+        diff = np.diff(padded)
+        starts = np.where(diff == 1)[0]
+        ends = np.where(diff == -1)[0]
+        flat_top_run = int(np.max(ends - starts)) if len(starts) else 0
+    return {
+        "peak": round(peak, 4),
+        "clipped": bool(peak >= 0.95 or flat_top_run >= 3),
+        "clipped_samples": clipped_samples,
+        "flat_top_run": flat_top_run,
+    }
+
+
+def detect_sweep_discontinuity(rec, sweep, start, fs, f1=15.0, f2=22000.0):
+    """Detect audio dropouts or sudden packet-skip discontinuities in a raw log-sweep recording.
+
+    Two complementary time-domain checks (neither is confused by smooth speaker/TV DSP group delay):
+    1. Sudden silence dropout (>= 2 ms drop > 24 dB below local sweep envelope).
+    2. Broadband high-frequency click/step (> 6.5 kHz) during the low/mid portion of a broadband
+       log sweep where f(t) < 2000 Hz, caused by an abrupt sample skip/insertion or loud transient.
+    """
+    rec = np.asarray(rec, dtype=float)
+    n_sweep = len(sweep)
+    if n_sweep < int(0.4 * fs) or len(rec) < start + n_sweep:
+        return {"discontinuity": False, "dropout": False, "click_crest_db": 0.0, "reason": None}
+
+    # Locate approximate acoustic onset of the sweep via broadband energy envelope
+    seg = rec[start:min(len(rec), start + n_sweep + int(0.35 * fs))]
+    win_n = max(1, int(round(0.010 * fs)))  # 10 ms RMS blocks
+    n_blocks = len(seg) // win_n
+    if n_blocks < 25:
+        return {"discontinuity": False, "dropout": False, "click_crest_db": 0.0, "reason": None}
+    blk_rms = np.sqrt(np.mean(seg[:n_blocks * win_n].reshape(n_blocks, win_n) ** 2, axis=1))
+    # Active sweep body: middle 60% of the sweep (well clear of fade-in/out and deep bass rolloff)
+    body_lo = max(1, int(0.25 * n_sweep / win_n))
+    body_hi = min(n_blocks, int(0.90 * n_sweep / win_n))
+    body = blk_rms[body_lo:body_hi]
+    if len(body) < 10:
+        return {"discontinuity": False, "dropout": False, "click_crest_db": 0.0, "reason": None}
+
+    med_body = float(np.median(body))
+    dropout = False
+    dropout_t = None
+    if med_body > 1e-5:
+        # Look for an isolated near-zero block (>= 28 dB below surrounding blocks)
+        # using fine 2 ms sub-blocks inside any suspect 10 ms block
+        fine_n = max(1, int(round(0.002 * fs)))
+        s0 = start + body_lo * win_n
+        s1 = start + body_hi * win_n
+        fine_cnt = (s1 - s0) // fine_n
+        fine_rms = np.sqrt(np.mean(rec[s0:s0 + fine_cnt * fine_n].reshape(fine_cnt, fine_n) ** 2, axis=1))
+        # Compare each 2 ms block against local 40 ms context (median of +-10 blocks)
+        for idx in range(10, len(fine_rms) - 10):
+            local = float(np.median(np.concatenate([fine_rms[idx - 10:idx - 2], fine_rms[idx + 3:idx + 11]])))
+            if local > 5e-5 and fine_rms[idx] < local * 10 ** (-28.0 / 20.0):
+                # Require at least 2 consecutive 2 ms quiet blocks (4 ms) OR near-digital-zero (< -60 dB)
+                if (idx + 1 < len(fine_rms) and fine_rms[idx + 1] < local * 10 ** (-24.0 / 20.0)) or fine_rms[idx] < local * 1e-3:
+                    dropout = True
+                    dropout_t = round((body_lo * win_n + idx * fine_n) / fs, 2)
+                    break
+
+    # Broadband click / phase-step discontinuity check for wide-range sweeps
+    click_crest_db = 0.0
+    click_detected = False
+    click_t = None
+    if f1 <= 60.0 and f2 >= 10000.0 and fs >= 32000:
+        dur = n_sweep / fs
+        rate = dur / np.log(f2 / f1)
+        # Time when instantaneous sweep frequency reaches 1600 Hz (4th harmonic still < 6.4 kHz)
+        t_cut = rate * np.log(1600.0 / f1)
+        t_beg = max(0.25, rate * np.log(60.0 / f1))
+        if t_cut > t_beg + 0.3:
+            # Allow up to 0.25 s latency before acoustic sweep arrives
+            i0 = start + int(round((t_beg + 0.05) * fs))
+            i1 = min(len(rec), start + int(round(t_cut * fs)))
+            if i1 - i0 > int(0.3 * fs):
+                sos_hp = signal.butter(6, 7500.0, "highpass", fs=fs, output="sos")
+                hp = signal.sosfiltfilt(sos_hp, rec[max(0, i0 - 256):min(len(rec), i1 + 256)])
+                hp = hp[256:256 + (i1 - i0)]
+                # 1 ms moving peak vs robust noise floor (MAD)
+                hop = max(1, int(round(0.001 * fs)))
+                nb = len(hp) // hop
+                if nb >= 50:
+                    peaks = np.max(np.abs(hp[:nb * hop].reshape(nb, hop)), axis=1)
+                    floor = float(np.percentile(peaks, 60)) + 1e-12
+                    k_max = int(np.argmax(peaks))
+                    peak_val = float(peaks[k_max])
+                    click_crest_db = float(dsp.db(peak_val / floor))
+                    # Require both large crest above HF floor (>= 24 dB) AND meaningful absolute amplitude
+                    # relative to sweep body (>= -45 dB below sweep body RMS)
+                    if click_crest_db >= 24.0 and peak_val > med_body * 10 ** (-45.0 / 20.0):
+                        click_detected = True
+                        click_t = round((i0 - start + k_max * hop) / fs, 2)
+
+    reason = None
+    if dropout:
+        reason = f"Audio dropout detected at {dropout_t:.2f} s into the sweep."
+    elif click_detected:
+        reason = f"Sudden discontinuity or transient click detected at {click_t:.2f} s into the sweep ({click_crest_db:.1f} dB crest)."
+
+    return {
+        "discontinuity": bool(dropout or click_detected),
+        "dropout": bool(dropout),
+        "click_detected": bool(click_detected),
+        "click_crest_db": round(click_crest_db, 1),
+        "reason": reason,
+    }
+
+
+def _earliest_onset(ir, fs):
+    """Earliest clear mid/high-frequency arrival (>= 25% of peak) to avoid mistaking
+    a speaker's own early direct arrival for acausal pre-arrival glitch energy."""
+    sos = signal.butter(2, [500.0, 8000.0], fs=fs, btype="bandpass", output="sos")
+    env = np.abs(signal.hilbert(signal.sosfiltfilt(sos, ir)))
+    peak = int(np.argmax(env))
+    if env[peak] <= 0 or env[peak] < 10.0 * float(np.median(env)):
+        return int(np.argmax(np.abs(ir)))
+    start = max(0, peak - int(round(0.015 * fs)))
+    region = env[start:peak + int(round(0.002 * fs))]
+    cands = signal.find_peaks(region, height=0.25 * env[peak], distance=max(1, int(round(0.001 * fs))))[0]
+    return start + int(cands[0]) if len(cands) else peak
+
+
+def analyze_ir_quality(ir, fs, anchor=None, is_sub=False):
+    """Single impulse-response health metrics: SNR, acausal pre-arrival energy, anchor offset."""
+    ir = np.asarray(ir, dtype=float)
+    n = len(ir)
+    if n < int(0.05 * fs) or not np.isfinite(ir).all():
+        return {"ok": False, "snr_db": 0.0, "pre_bp_db": 0.0, "pre_hp_db": 0.0, "issues": ["Invalid impulse response."]}
+
+    if anchor is None:
+        anchor = int(np.argmax(np.abs(ir[:int(0.1 * fs)]))) if is_sub else _earliest_onset(ir, fs)
+
+    # Tail noise floor (last 15% of IR before taper)
+    t_lo = int(0.60 * n)
+    t_hi = int(0.85 * n)
+    tail_rms = float(np.sqrt(np.mean(ir[t_lo:t_hi] ** 2))) if t_hi > t_lo else 1e-12
+    peak = float(np.max(np.abs(ir)))
+    snr_db = float(dsp.db(peak / max(tail_rms, 1e-12)))
+
+    issues = []
+    pre_bp_db = -99.0
+    pre_hp_db = -99.0
+    if not is_sub and anchor >= int(0.008 * fs):
+        a_lo = max(0, anchor - int(round(0.015 * fs)))
+        a_hi = max(a_lo + 1, anchor - int(round(0.001 * fs)))
+        main_end = min(n, anchor + int(round(0.050 * fs)))
+        if a_hi - a_lo >= int(0.004 * fs) and main_end > anchor:
+            # Causal 2nd-order filters never leak post-arrival energy backwards in time
+            # while keeping group delay small (~2.5 ms) so a 10 ms pre-arrival glitch stays
+            # inside [anchor - 15 ms, anchor - 1 ms].
+            sos_bp = signal.butter(2, [40.0, 250.0], "bandpass", fs=fs, output="sos")
+            sos_hp = signal.butter(2, 250.0, "highpass", fs=fs, output="sos")
+            ir_bp = signal.sosfilt(sos_bp, ir)
+            ir_hp = signal.sosfilt(sos_hp, ir)
+            pre_bp_db = float(dsp.db(np.max(np.abs(ir_bp[a_lo:a_hi])) / max(np.max(np.abs(ir_bp[anchor:main_end])), 1e-12)))
+            pre_hp_db = float(dsp.db(np.max(np.abs(ir_hp[a_lo:a_hi])) / max(np.max(np.abs(ir_hp[anchor:main_end])), 1e-12)))
+            # A negative 10 ms stream dropout shifts low/mid energy right into [anchor - 15 ms, anchor - 1 ms]
+            if pre_bp_db > -18.5:
+                issues.append(
+                    f"Strong pre-arrival low-frequency energy ({pre_bp_db:.1f} dB before main arrival), "
+                    "typical of a mid-sweep recording discontinuity or packet drop."
+                )
+            if pre_hp_db > -20.0:
+                issues.append(
+                    f"Strong pre-arrival mid/high energy ({pre_hp_db:.1f} dB before main arrival), "
+                    "indicating a recording glitch or misaligned anchor."
+                )
+
+    if snr_db < (18.0 if is_sub else 25.0):
+        issues.append(f"Low impulse signal-to-noise ratio ({snr_db:.1f} dB).")
+
+    return {
+        "ok": len(issues) == 0,
+        "snr_db": round(snr_db, 1),
+        "anchor_ms": round(anchor * 1000.0 / fs, 2),
+        "pre_bp_db": round(pre_bp_db, 1),
+        "pre_hp_db": round(pre_hp_db, 1),
+        "issues": issues,
+    }
+
+
+def compare_band_timing(ir_current, ir_reference, fs, max_lag_ms=25.0):
+    """Band-by-band cross-correlation lag (current relative to reference) for repeatability diagnostics.
+
+    Positive lag means `ir_current` arrives later than `ir_reference`.
+    Classifies any large discrepancy into:
+      - "consistent": all correlated bands agree within ~2 ms
+      - "uniform_shift": all bands shifted together (recording window / anchor shift)
+      - "sub_timing_shift": low bass (<100 Hz) shifted while mid/treble (>220 Hz) stay aligned
+      - "stream_discontinuity": bass AND lower-mid (220-500 Hz) jump together relative to treble
+        (the exact signature of a WASAPI 10 ms packet dropout mid-sweep)
+    """
+    a = np.asarray(ir_reference, dtype=float)
+    b = np.asarray(ir_current, dtype=float)
+    win = min(len(a), len(b), int(0.25 * fs))
+    a_w, b_w = a[:win], b[:win]
+    max_samp = int(round(max_lag_ms * fs / 1000.0))
+
+    band_results = []
+    for label, lo, hi in BANDS:
+        fa = _bandpass(a_w, lo, hi, fs)
+        fb = _bandpass(b_w, lo, hi, fs)
+        denom = float(np.sqrt(np.sum(fa ** 2) * np.sum(fb ** 2)))
+        if denom < 1e-20:
+            band_results.append({"band": label, "lo_hz": lo, "hi_hz": hi, "lag_ms": None, "corr": 0.0})
+            continue
+        cc = signal.correlate(fb, fa, mode="full")
+        lags = signal.correlation_lags(len(fb), len(fa), mode="full")
+        mask = np.abs(lags) <= max_samp
+        cc_m, lags_m = cc[mask], lags[mask]
+        k = int(np.argmax(cc_m))
+        lag_samp = float(lags_m[k])
+        if 0 < k < len(cc_m) - 1:
+            lag_samp += float(dsp._parabola(cc_m, k))
+        corr = float(cc_m[k] / denom)
+        band_results.append({
+            "band": label,
+            "lo_hz": lo,
+            "hi_hz": hi,
+            "lag_ms": round(lag_samp * 1000.0 / fs, 2),
+            "corr": round(corr, 3),
+        })
+
+    valid = [r for r in band_results if r["lag_ms"] is not None and r["corr"] >= 0.55]
+    high = [r for r in valid if r["lo_hz"] >= 500.0]
+    low = [r for r in valid if r["hi_hz"] <= 220.0]
+    lower_mid = [r for r in valid if r["lo_hz"] == 220.0]
+
+    ref_high_ms = float(np.median([r["lag_ms"] for r in high])) if high else 0.0
+    max_step_ms = 0.0
+    low_vs_high_ms = 0.0
+    mid_vs_high_ms = 0.0
+    if low and high:
+        low_vs_high_ms = float(np.median([r["lag_ms"] for r in low]) - ref_high_ms)
+    if lower_mid and high:
+        mid_vs_high_ms = float(lower_mid[0]["lag_ms"] - ref_high_ms)
+    if len(valid) >= 2:
+        lags_v = [r["lag_ms"] for r in valid]
+        max_step_ms = float(max(lags_v) - min(lags_v))
+
+    classification = "consistent"
+    warning = None
+    if max_step_ms >= 3.0:
+        # Both bass AND 220-500 Hz (main speaker above subwoofer crossover) jumped together vs treble
+        if abs(low_vs_high_ms) >= 3.0 and abs(mid_vs_high_ms) >= 3.0 and np.sign(low_vs_high_ms) == np.sign(mid_vs_high_ms):
+            classification = "stream_discontinuity"
+            jump = 0.5 * (low_vs_high_ms + mid_vs_high_ms)
+            near_10 = " (near one 10 ms Windows audio buffer packet)" if abs(abs(jump) - 10.0) <= 1.5 else ""
+            warning = (
+                f"Frequency-dependent timing jump of {jump:+.1f} ms between 30–500 Hz and >500 Hz{near_10}. "
+                "Because midbass above the subwoofer crossover shifted by the same amount as deep bass, "
+                "this indicates a recording or playback stream discontinuity during the sweep rather than DAC clock drift."
+            )
+        elif abs(low_vs_high_ms) >= 2.0 and abs(mid_vs_high_ms) < 2.0:
+            classification = "sub_timing_shift"
+            warning = (
+                f"Low-frequency timing shifted by {low_vs_high_ms:+.1f} ms relative to midrange/treble "
+                "while 220–6000 Hz stayed aligned, consistent with a subwoofer-to-speaker timing change."
+            )
+        else:
+            classification = "band_discrepancy"
+            warning = f"Frequency-dependent timing discrepancy of {max_step_ms:.1f} ms across bands; check sweep repeatability."
+    elif abs(ref_high_ms) >= 2.5 and max_step_ms < 2.0:
+        classification = "uniform_shift"
+        warning = (
+            f"All frequency bands shifted uniformly by {ref_high_ms:+.1f} ms (recording reference/anchor shift, "
+            "not a relative DAC delay change)."
+        )
+
+    return {
+        "bands": band_results,
+        "classification": classification,
+        "low_vs_high_ms": round(low_vs_high_ms, 2),
+        "mid_vs_high_ms": round(mid_vs_high_ms, 2),
+        "max_band_spread_ms": round(max_step_ms, 2),
+        "uniform_shift_ms": round(ref_high_ms, 2),
+        "warning": warning,
+    }
+
+
+def check_verification_sweep(rec, ir, sweep, start, fs, prev_ir=None, snr_db=None, timing=None):
+    """Comprehensive reliability gate for a newly recorded verification sweep.
+
+    Returns {ok, fatal_reason, warnings, clip, discontinuity, ir_quality, repeatability}.
+    When `ok` is False, the caller must discard this verification and preserve the previous result.
+    """
+    clip = detect_clipping(rec)
+    disc = detect_sweep_discontinuity(rec, sweep, start, fs)
+    ir_q = analyze_ir_quality(ir, fs)
+    rep = compare_band_timing(ir, prev_ir, fs) if prev_ir is not None else None
+
+    warnings = []
+    fatal = None
+
+    if clip["clipped"]:
+        fatal = "Microphone clipped during verification. Reduce the test level and retry."
+    elif snr_db is not None and (not np.isfinite(snr_db) or snr_db < 25.0 or clip["peak"] < 1e-7):
+        fatal = "Live sweep too quiet or noisy. Pause other audio and check the microphone and volume."
+    elif disc["dropout"]:
+        fatal = f"Unreliable verification: {disc['reason']} Previous result was kept."
+    elif disc["click_detected"]:
+        fatal = f"Unreliable verification: {disc['reason']} Previous result was kept."
+    elif rep is not None and rep["classification"] == "stream_discontinuity":
+        fatal = f"Unreliable verification: {rep['warning']} Previous result was kept."
+    elif ir_q["pre_bp_db"] > -17.0 or ir_q["pre_hp_db"] > -18.0:
+        fatal = (
+            "Unreliable verification: strong energy appeared before the main acoustic arrival "
+            f"(bass {ir_q['pre_bp_db']:.1f} dB, mid/high {ir_q['pre_hp_db']:.1f} dB), indicating a "
+            "stream discontinuity during the sweep. Previous result was kept."
+        )
+
+    if not fatal:
+        if ir_q["issues"]:
+            warnings.extend(ir_q["issues"])
+        if rep is not None and rep["warning"] and rep["classification"] != "uniform_shift":
+            warnings.append(rep["warning"])
+        if timing:
+            rows = timing.get("trace") or []
+            gaps = [r["buffer_difference_ms"] for r in rows if "buffer_difference_ms" in r]
+            if gaps and max(gaps) - min(gaps) > 2.0:
+                warnings.append(
+                    f"Playback buffer difference varied by {max(gaps) - min(gaps):.2f} ms during the sweep."
+                )
+
+    return {
+        "ok": fatal is None,
+        "fatal_reason": fatal,
+        "warnings": warnings,
+        "clip": clip,
+        "discontinuity": disc,
+        "ir_quality": ir_q,
+        "repeatability": rep,
+    }
+
+
+def audit_measurement(meas, cfg):
+    """Audit stored measurement IRs (and any capture diagnostics) and flag unreliable positions.
+
+    In multi-position measurements (positions >= 2), positions with severe clipping,
+    dropouts/discontinuities or catastrophically low SNR are excluded from optimization
+    when at least one clean position remains.
+    """
+    fs = meas["fs"]
+    n_ways = len(cfg["ways"])
+    keys = [f"s{si}w{wi}" for si in range(len(cfg["speakers"])) for wi in range(n_ways)]
+    if "sub" in meas.get("irs", {}):
+        keys.append("sub")
+    if not keys or keys[0] not in meas.get("irs", {}):
+        return {"status": "good", "excluded_positions": [], "issues": [], "drivers": {}}
+
+    n_pos = len(meas["irs"][keys[0]])
+    capture_q = meas.get("quality") or {}
+    bad_positions = set()
+    issues = []
+    per_driver = {}
+
+    for key in keys:
+        irs = meas["irs"].get(key) or []
+        is_sub = key == "sub"
+        drv_rows = []
+        levels = []
+        for pi, ir in enumerate(irs):
+            q = analyze_ir_quality(ir, fs, is_sub=is_sub)
+            cap = (capture_q.get(key) or [None] * n_pos)[pi] if pi < len(capture_q.get(key) or []) else None
+            clipped = bool(cap and (cap.get("clip") or {}).get("clipped"))
+            discont = bool(cap and (cap.get("discontinuity") or {}).get("discontinuity"))
+            ref_info = (cap or {}).get("timing_ref")
+            rms = float(np.sqrt(np.mean(np.asarray(ir, dtype=float) ** 2)))
+            levels.append(dsp.db(rms))
+            severe = clipped or discont or (q["snr_db"] < (12.0 if is_sub else 18.0)) or (
+                not is_sub and (q["pre_bp_db"] > -17.0 or q["pre_hp_db"] > -18.0)
+            )
+            row = {
+                "position": pi + 1,
+                "snr_db": q["snr_db"],
+                "pre_bp_db": q["pre_bp_db"],
+                "pre_hp_db": q["pre_hp_db"],
+                "clipped": clipped,
+                "discontinuity": discont,
+                "severe": severe,
+                "issues": list(q["issues"]),
+            }
+            if ref_info and ref_info.get("warning"):
+                row["issues"].append(ref_info["warning"])
+            if cap and (cap.get("discontinuity") or {}).get("reason"):
+                row["issues"].append(cap["discontinuity"]["reason"])
+            if severe and n_pos > 1:
+                bad_positions.add(pi)
+            drv_rows.append(row)
+
+        # In multi-position measurements, also flag a position whose level dropped > 12 dB below median
+        if n_pos >= 3 and len(levels) == n_pos:
+            med_lv = float(np.median(levels))
+            for pi, lv in enumerate(levels):
+                if lv < med_lv - 12.0:
+                    bad_positions.add(pi)
+                    drv_rows[pi]["severe"] = True
+                    drv_rows[pi]["issues"].append(
+                        f"Level {lv - med_lv:.1f} dB below other positions (possible mic obstruction or dropout)."
+                    )
+        per_driver[key] = drv_rows
+
+    # Never exclude ALL positions — keep at least one
+    if len(bad_positions) >= n_pos:
+        bad_positions.clear()
+
+    excluded = sorted(bad_positions)
+    if excluded:
+        pos_list = ", ".join(str(p + 1) for p in excluded)
+        issues.append(
+            f"Excluded unreliable microphone position(s) {pos_list} from optimization due to recording glitches, "
+            "clipping or low signal-to-noise ratio."
+        )
+
+    any_warn = bool(excluded)
+    for key, rows in per_driver.items():
+        for r in rows:
+            for msg in r["issues"]:
+                any_warn = True
+                if len(issues) < 8:
+                    tag = f"{key} pos {r['position']}" if n_pos > 1 else key
+                    issues.append(f"{tag}: {msg}")
+
+    status = "degraded" if excluded else ("warning" if any_warn else "good")
+    return {
+        "status": status,
+        "n_positions": n_pos,
+        "excluded_positions": [p + 1 for p in excluded],
+        "valid_indices": [p for p in range(n_pos) if p not in bad_positions],
+        "issues": issues,
+        "drivers": per_driver,
+    }

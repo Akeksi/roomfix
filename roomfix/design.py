@@ -17,12 +17,13 @@ drivers, or of the subwoofer) come on top of the measured values. The EQ is fitt
 without them, so that it does not undo them, and the predicted response includes them.
 """
 import copy
+import math
 
 import numpy as np
 from scipy import signal
 from scipy.optimize import least_squares
 
-from . import config, dsp
+from . import config, crossover, diagnostics, dsp
 from .measure import PRE, protect_response
 
 NFFT = 1 << 16
@@ -30,10 +31,11 @@ GRID = dsp.log_grid(20.0, 20000.0, 24)
 
 
 # ---- processing chain ----------------------------------------------------
-def crossover_filters(cfg, wi):
+def crossover_filters(cfg, wi, sub_fc=None):
     xo, n, out = cfg["crossover"], len(cfg["ways"]), []
     if wi == 0 and config.sub(cfg):
-        out += dsp.linkwitz_riley("Highpass", float(config.sub(cfg)["crossover"]), "LR4")
+        fc = float(config.sub(cfg)["crossover"] if sub_fc is None else sub_fc)
+        out += dsp.linkwitz_riley("Highpass", fc, "LR4")
     if wi > 0:
         out += dsp.linkwitz_riley("Highpass", xo["freqs"][wi - 1], xo["slope"])
     if wi < n - 1:
@@ -118,13 +120,53 @@ def fit_peq(f, wanted, fs, n, f_lo, f_hi, max_boost, max_cut):
     fit = least_squares(cost, params, bounds=(lo, hi), max_nfev=40)
     filters = [{"type": "Peaking", "freq": round(float(2 ** lf), 1), "q": round(float(2 ** lq), 2),
                 "gain": round(float(g), 1)} for lf, g, lq in fit.x.reshape(-1, 3)]
-    return sorted((x for x in filters if abs(x["gain"]) >= 0.5), key=lambda x: x["freq"])
+    return sorted((x for x in filters if abs(x["gain"]) >= 0.5 and dsp.pole_radius(x, fs) < 0.999999),
+                  key=lambda x: x["freq"])
 
 
 # ---- crossover alignment ---------------------------------------------------
+def _earliest_direct_peak(ir, fs, search_end_s=0.35):
+    """Earliest clear wavefront peak in a band-limited impulse response.
+
+    Resists later room/ceiling reflections that can equal or slightly exceed the
+    direct arrival while still ignoring pre-arrival noise and sidelobes.
+    """
+    end = min(len(ir), max(1, int(round(search_end_s * fs))))
+    env = np.abs(signal.hilbert(ir[:end]))
+    pk = int(np.argmax(env))
+    peak = float(env[pk])
+    if peak <= 0.0:
+        return float(pk)
+    med = float(np.median(env)) + 1e-12
+    lo = max(0, pk - int(round(0.020 * fs)))
+    excl = max(1, int(round(0.0012 * fs)))
+    k = pk
+    if dsp.db(peak / med) >= 18.0 and pk > lo + excl:
+        pre = env[lo:pk - excl]
+        if len(pre):
+            cands = signal.find_peaks(pre, height=max(0.35 * peak, 10.0 * med), distance=excl)[0]
+            for c in cands:
+                cand = lo + int(c)
+                if float(np.min(env[cand:pk + 1])) < 0.85 * min(float(env[cand]), peak):
+                    k = cand
+                    break
+    return float(k + dsp._parabola(env, k))
+
+
+def _arrival_band_window(f, f_lo, f_hi):
+    """Smooth octave-tapered arrival bandpass preferring midband direct sound (450-2500 Hz)
+    unless the speaker's usable passband lies higher (e.g., dedicated supertweeter)."""
+    if f_lo <= 1200.0 and f_hi >= 1600.0:
+        lo_edge, hi_edge = max(320.0, f_lo * 0.8), 3500.0
+    else:
+        lo_edge = max(350.0, f_lo)
+        hi_edge = min(11000.0, max(lo_edge * 2.0, f_hi))
+    return np.clip(np.minimum(np.log2(f / lo_edge) / 0.5, np.log2(hi_edge / f) / 0.5), 0, 1)
+
+
 def _gate(ir, fs, length):
-    """Keep the direct sound: from 2 ms before the envelope peak for `length` seconds."""
-    k = int(dsp.envelope_peak(ir))
+    """Keep the direct sound: from 2 ms before the direct arrival peak for `length` seconds."""
+    k = int(round(_earliest_direct_peak(ir, fs, search_end_s=max(0.35, len(ir) / fs))))
     a, b, fade = max(k - int(0.002 * fs), 0), k + int(length * fs), int(length * fs / 2)
     win = np.zeros(len(ir))
     win[a:b] = 1.0
@@ -221,10 +263,16 @@ def design(cfg, meas, cal=None, verify_irs=None):
         return np.fft.rfft(ir, NFFT) / mic * np.conj(p) / (np.abs(p) ** 2 + 1e-4)
 
     speakers, work, hints, notes = [], [], {}, []
+    quality = diagnostics.audit_measurement(meas, cfg)
+    valid_pos = quality.get("valid_indices")
+    if quality.get("excluded_positions"):
+        notes.append(quality["issues"][0])
     for si, spk in enumerate(cfg["speakers"]):
         keys = [f"s{si}w{wi}" for wi in range(n_ways)]
-        n_pos = len(meas["irs"][keys[0]])
-        resp = [[raw(k, wi, ir) for ir in meas["irs"][k]] for wi, k in enumerate(keys)]
+        raw_n_pos = len(meas["irs"][keys[0]])
+        use_pos = [p for p in (valid_pos or range(raw_n_pos)) if p < raw_n_pos] or list(range(raw_n_pos))
+        n_pos = len(use_pos)
+        resp = [[raw(k, wi, meas["irs"][k][p]) for p in use_pos] for wi, k in enumerate(keys)]
         xo = [dsp.response(crossover_filters(cfg, wi), fs, f) for wi in range(n_ways)]
         drv_db = [_smooth_db(f, np.mean([np.abs(h) ** 2 for h in r], axis=0), 1 / 6) for r in resp]
 
@@ -235,12 +283,13 @@ def design(cfg, meas, cal=None, verify_irs=None):
             lv = [_mean_db(drv_db[wi], fx[wi - 1] * 1.25 if wi else 100.0,
                            fx[wi] / 1.25 if wi < n_ways - 1 else 10000.0) for wi in range(n_ways)]
             gains = [float(np.clip(round(min(lv) - x, 1), -24, 0)) for x in lv]
-            # time alignment and polarity, pairwise from the bottom up (direct sound, position 1)
+            # time alignment and polarity, pairwise from the bottom up (direct sound, first valid position)
+            p0 = use_pos[0]
             for wi in range(1, n_ways):
                 fc = fx[wi - 1]
                 length = float(np.clip(4 / fc, 0.004, 0.04))
-                a = raw(keys[wi - 1], wi - 1, _gate(meas["irs"][keys[wi - 1]][0], fs, length)) * xo[wi - 1]
-                b = raw(keys[wi], wi, _gate(meas["irs"][keys[wi]][0], fs, length)) * xo[wi]
+                a = raw(keys[wi - 1], wi - 1, _gate(meas["irs"][keys[wi - 1]][p0], fs, length)) * xo[wi - 1]
+                b = raw(keys[wi], wi, _gate(meas["irs"][keys[wi]][p0], fs, length)) * xo[wi]
                 d, flip = align(a * 10 ** (gains[wi - 1] / 20), b * 10 ** (gains[wi] / 20), f, fs, fc,
                                 hints[wi] if si else None)
                 if not si:
@@ -254,17 +303,16 @@ def design(cfg, meas, cal=None, verify_irs=None):
         total = [sum(resp[wi][p] * chain[wi] for wi in range(n_ways)) for p in range(n_pos)]
         power = np.mean([np.abs(t) ** 2 for t in total], axis=0)
 
-        # arrival time of the whole speaker (position 1, 500 Hz - 8 kHz)
-        win = np.clip(np.minimum(np.log2(f / 350) / 0.5, np.log2(11000 / f) / 0.5), 0, 1)
-        arrival = dsp.envelope_peak(np.fft.irfft(total[0] * win, NFFT))
-
         fine, third = _smooth_db(f, power, FINE), _smooth_db(f, power, 1 / 3)
         coarse = _smooth_db(f, power, 1 / 2)
         # usable range of the speaker: where the octave-smoothed level is within 6 dB of the midband
         wide = _smooth_db(f, power, 1.0)
         ok = np.where(wide > np.median(third[(GRID >= 200) & (GRID <= 5000)]) - 6)[0]
         f_lo = tgt["f_min"] or (GRID[ok[0]] if len(ok) else GRID[0])
-        f_hi = tgt["f_max"] or (GRID[ok[-1]] if len(ok) else GRID[-1])
+        f_hi = tgt["f_max"] or (GRID[-1] if not len(ok) else GRID[ok[-1]])
+        # arrival time of the whole speaker (position 1, direct midband wavefront)
+        win = _arrival_band_window(f, float(f_lo), float(f_hi))
+        arrival = _earliest_direct_peak(np.fft.irfft(total[0] * win, NFFT), fs)
         sel = (GRID >= max(2 * f_lo, 200)) & (GRID <= min(f_hi / 2, 6000))
         if not sel.any():
             sel = (GRID >= f_lo) & (GRID <= f_hi)
@@ -276,7 +324,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             band = (f > 200) & (f < 2000)
             cross = np.zeros(len(f), complex)
             cross[band] = first[band] * np.conj(total[0][band])
-            lags = np.arange(-int(0.01 * fs), int(0.01 * fs) + 1)
+            lags = np.arange(-int(0.015 * fs), int(0.015 * fs) + 1)
             corr = signal.hilbert(np.fft.irfft(cross, NFFT))[lags % NFFT]
             peak = corr[np.argmax(np.abs(corr))]
             agree = peak.real / max(abs(peak), 1e-30)  # +1: same polarity, -1: reversed
@@ -288,17 +336,33 @@ def design(cfg, meas, cal=None, verify_irs=None):
                 notes.append(f"Could not tell for sure whether {spk['name']} has the same polarity as "
                              f"{cfg['speakers'][0]['name']}; it is left as connected. Measure again with the "
                              "microphone centred between the speakers to be sure.")
+        # Keep way-0 spectrum without subwoofer HP (plus upper ways) so candidate subwoofer
+        # crossover frequencies can be evaluated without touching active driver protection.
+        no_sub_hp0 = (dsp.response(dsp.linkwitz_riley("Lowpass", cfg["crossover"]["freqs"][0], cfg["crossover"]["slope"]), fs, f)
+                      if n_ways > 1 else np.ones(len(f), complex))
+        sign0 = -1 if inverts[0] else 1
+        w0_chain = no_sub_hp0 * 10 ** (gains[0] / 20) * sign0 * np.exp(-2j * np.pi * f * delays[0] / fs)
+        woofer_pre_hp = [resp[0][p] * w0_chain for p in range(n_pos)]
+        upper_ways = [sum((resp[wi][p] * chain[wi] for wi in range(1, n_ways)), np.zeros(len(f), complex))
+                      for p in range(n_pos)]
         # the same with the changes by hand, for the predicted response
         sa, wa = spk_adj[si], way_adj[si]
         total_m, fine_m = total, fine
+        w0_chain_m = no_sub_hp0 * 10 ** ((gains[0] + wa[0][0]) / 20) * (-1 if inverts[0] ^ wa[0][2] ^ sa[2] else 1) \
+            * np.exp(-2j * np.pi * f * (delays[0] + ms(wa[0][1])) / fs)
+        woofer_pre_hp_m = [resp[0][p] * w0_chain_m for p in range(n_pos)]
+        upper_ways_m = upper_ways
         if sa[2] or any(g or d or i for g, d, i in wa):
             chain_m = [xo[wi] * 10 ** ((gains[wi] + wa[wi][0]) / 20) * (-1 if inverts[wi] ^ wa[wi][2] ^ sa[2] else 1)
                        * np.exp(-2j * np.pi * f * (delays[wi] + ms(wa[wi][1])) / fs) for wi in range(n_ways)]
             total_m = [sum(resp[wi][p] * chain_m[wi] for wi in range(n_ways)) for p in range(n_pos)]
+            upper_ways_m = [sum((resp[wi][p] * chain_m[wi] for wi in range(1, n_ways)), np.zeros(len(f), complex))
+                            for p in range(n_pos)]
             fine_m = _smooth_db(f, np.mean([np.abs(t) ** 2 for t in total_m], axis=0), FINE)
         work.append(dict(fine=fine, coarse=coarse, f_lo=float(f_lo), f_hi=float(f_hi), offset=offset,
-                         arrival=arrival, drv_db=drv_db, xo=xo, gains=gains, total=total,
-                         total_m=total_m, fine_m=fine_m))
+                         arrival=arrival, drv_db=drv_db, xo=xo, gains=gains,
+                         total=total, total_m=total_m, fine_m=fine_m, woofer_pre_hp=woofer_pre_hp,
+                         upper_ways=upper_ways, woofer_pre_hp_m=woofer_pre_hp_m, upper_ways_m=upper_ways_m))
         speakers.append({
             "name": spk["name"], "input": spk["input"], "eq": [], "gain": 0.0,
             "ways": [{"name": ways[wi]["name"], "channel": spk["channels"][wi],
@@ -306,53 +370,84 @@ def design(cfg, meas, cal=None, verify_irs=None):
                       "invert": inverts[wi], "delay": int(delays[wi])} for wi in range(n_ways)],
         })
 
+    if tgt.get("natural_hf") and work:
+        avg_power = np.mean([np.mean([np.abs(t) ** 2 for t in w["total"]], axis=0) for w in work], axis=0)
+        nat_db = _smooth_db(f, avg_power, 0.75)
+        anchor = (GRID >= 300) & (GRID <= 600)
+        delta = nat_db - shape
+        delta = delta - float(np.mean(delta[anchor]))
+        blend = np.clip(np.log2(GRID / 400.0), 0.0, 1.0)
+        shape = shape + delta * blend
+        for w in work:
+            sel = (GRID >= max(2 * w["f_lo"], 200)) & (GRID <= min(w["f_hi"] / 2, 6000))
+            if not sel.any():
+                sel = (GRID >= w["f_lo"]) & (GRID <= w["f_hi"])
+            w["offset"] = float(np.mean((w["fine"] - shape)[sel]))
+
     # speakers: equal level and equal arrival time at the microphone
     common = min(w["offset"] for w in work)
     latest = max(w["arrival"] for w in work)
     for spk, w in zip(speakers, work):
         spk["delay"] = int(round(latest - w["arrival"]))
 
-    # subwoofer: level, delay and polarity against all speakers playing together
-    sub, wait = None, 0
+    # subwoofer: timing-robust crossover, level, delay and polarity across all speakers & positions
+    sub, wait, sub_analysis, uncertainty_ms = None, 0, None, 0.0
     if config.sub(cfg):
-        fc = float(config.sub(cfg)["crossover"])
-        lp = dsp.linkwitz_riley("Lowpass", fc, "LR4")
-        h_lp = dsp.response(lp, fs, f)
-        offsets = meas.get("offsets", {}).get("sub") or [0.0] * len(meas["irs"]["sub"])
+        raw_sub_irs = meas["irs"]["sub"]
+        sub_pos = [p for p in (valid_pos or range(len(raw_sub_irs))) if p < len(raw_sub_irs)] or list(range(len(raw_sub_irs)))
+        all_offsets = meas.get("offsets", {}).get("sub") or [0.0] * len(raw_sub_irs)
         # (on its own device, the subwoofer's level relative to the speakers is the one
         # measured through the playback engines, like its delay)
-        gains = meas.get("gains", {}).get("sub") or [0.0] * len(offsets)
-        hs = [np.fft.rfft(ir, NFFT) / mic * np.exp(-2j * np.pi * f * off / fs) * 10 ** (gain / 20)
-              for ir, off, gain in zip(meas["irs"]["sub"], offsets, gains)]
+        all_gains = meas.get("gains", {}).get("sub") or [0.0] * len(all_offsets)
+        offsets = [all_offsets[p] for p in sub_pos]
+        gains = [all_gains[p] for p in sub_pos]
+        hs = [np.fft.rfft(raw_sub_irs[p], NFFT) / mic * np.exp(-2j * np.pi * f * off / fs) * 10 ** (gain / 20)
+              for p, off, gain in zip(sub_pos, offsets, gains)]
         sub_db = _smooth_db(f, np.mean([np.abs(h) ** 2 for h in hs], axis=0), 1 / 6)
-        sub_offset = _mean_db(sub_db - shape, fc / 2.5, fc)
-        upper = sum(w["total"][0] * np.exp(-2j * np.pi * f * spk["delay"] / fs) * 10 ** ((common - w["offset"]) / 20)
-                    for spk, w in zip(speakers, work))
-        lower = hs[0] * h_lp * 10 ** ((common - sub_offset) / 20) * len(speakers)
-        # The devices may be far apart in time: find the bulk delay first, then the exact one.
-        # Bass rings on in a room, so the two correlate at many delays, tens of milliseconds
-        # apart. The right one is next to where the sound actually arrives: the subwoofer's
-        # bass against the direct sound of the speakers.
-        band = (f > fc / 2) & (f < fc * 2)
-        cross, seen = np.zeros(len(f), complex), np.zeros(len(f), complex)
-        cross[band] = lower[band] * np.conj(upper[band])
-        seen[band] = lower[band]
-        t_sub = dsp.envelope_peak(np.fft.irfft(seen, NFFT))
-        first = int(round((t_sub if t_sub < NFFT // 2 else t_sub - NFFT) - latest))
-        near = first + np.arange(-int(fs / fc), int(fs / fc) + 1)
-        bulk = int(near[np.argmax(np.abs(signal.hilbert(np.fft.irfft(cross, NFFT)))[near % NFFT])])
-        d, flip = align(lower * np.exp(2j * np.pi * f * bulk / fs), upper, f, fs, fc)
-        late = bulk + d  # > 0: the subwoofer arrives later, so the speakers must wait for it
+        uncertainty_ms = crossover.effective_uncertainty_ms(cfg)
+        opt = crossover.optimize_subwoofer(
+            cfg,
+            [w["woofer_pre_hp"] for w in work],
+            [w["upper_ways"] for w in work],
+            [spk["delay"] for spk in speakers],
+            [w["offset"] for w in work],
+            common,
+            hs,
+            sub_db,
+            f,
+            GRID,
+            FINE,
+            shape,
+            fs,
+            NFFT,
+            [spk["name"] for spk in speakers],
+            fallback_arrival=latest,
+        )
+        fc = float(opt["crossover_hz"])
+        sub_analysis = opt["analysis"]
+        lp = dsp.linkwitz_riley("Lowpass", fc, "LR4")
+        h_lp = dsp.response(lp, fs, f)
+        if abs(fc - float(config.sub(cfg)["crossover"])) > 1e-6:
+            h_hp = dsp.response(dsp.linkwitz_riley("Highpass", fc, "LR4"), fs, f)
+            for spk, w, tot in zip(speakers, work, opt["speaker_totals"]):
+                spk["ways"][0]["filters"] = crossover_filters(cfg, 0, sub_fc=fc)
+                w["total"] = tot
+                w["fine"] = _smooth_db(f, np.mean([np.abs(t) ** 2 for t in tot], axis=0), FINE)
+                w["total_m"] = [wf * h_hp + up for wf, up in zip(w["woofer_pre_hp_m"], w["upper_ways_m"])]
+                w["fine_m"] = _smooth_db(f, np.mean([np.abs(t) ** 2 for t in w["total_m"]], axis=0), FINE)
+        late = opt["late_samp"]  # > 0: the subwoofer arrives later, so the speakers must wait for it
+        flip = opt["invert"]
         wait = max(late, 0)
         sub = {"name": "Subwoofer", "channel": config.sub(cfg)["channel"], "device": config.sub_device(cfg),
-               "filters": lp, "gains": [round(w["offset"] - sub_offset, 1) for w in work],
+               "crossover": round(fc, 1), "filters": lp, "gains": opt["sub_gains"],
                "invert": bool(flip), "delay": int(max(-late, 0))}
         # room noise (rumble) must not pass for deep bass: the subwoofer is only corrected
         # down to where it is clearly above the noise floor of its measurement
         floor = 0.0
         if meas["irs"].get("noise_sub") is not None and len(meas["irs"]["noise_sub"]):
+            noise_sub = [meas["irs"]["noise_sub"][p] for p in sub_pos if p < len(meas["irs"]["noise_sub"])] or list(meas["irs"]["noise_sub"])
             noise_db = _smooth_db(f, np.mean([np.abs(np.fft.rfft(n, NFFT) / mic * 10 ** (g / 20)) ** 2
-                                              for n, g in zip(meas["irs"]["noise_sub"], gains)], axis=0), 1 / 3)
+                                              for n, g in zip(noise_sub, gains)], axis=0), 1 / 3)
             hidden = np.where((_smooth_db(f, np.mean([np.abs(h) ** 2 for h in hs], axis=0), 1 / 3) < noise_db + 10)
                               & (GRID < fc))[0]
             if len(hidden) and hidden[-1] + 1 < len(GRID):
@@ -374,6 +469,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             rel_m = rel + ms(sub_adj[1]) - ms(spk_adj[si][1])
             term_m = [h * h_lp * 10 ** ((gain + sub_adj[0]) / 20) * (-1 if flip ^ sub_adj[2] else 1)
                       * np.exp(-2j * np.pi * f * rel_m / fs) for h in hs]
+            w["sub_term_m"] = term_m
             power_m = np.mean([np.abs(t + b) ** 2 for t, b in zip(w["total_m"], term_m)], axis=0)
             w["bass_m"] = {"speaker": w["fine_m"],
                            "sub": _smooth_db(f, np.mean([np.abs(b) ** 2 for b in term_m], axis=0), FINE)}
@@ -430,26 +526,21 @@ def design(cfg, meas, cal=None, verify_irs=None):
                                      + way_adj[si][wi][0]})
         if sub:
             c["bass"] = {k: v - common for k, v in w.get("bass_m", w["bass"]).items()}
-        if verify_irs is not None and si < len(verify_irs):
-            h = np.fft.rfft(verify_irs[si], NFFT) / mic
-            c["verified"] = _smooth_db(f, np.abs(h) ** 2, FINE) - common + headroom + shift
-            win = np.clip(np.minimum(np.log2(f / 350) / 0.5, np.log2(11000 / f) / 0.5), 0, 1)
-            c["verified_arrival_ms"] = round((dsp.envelope_peak(np.fft.irfft(h * win, NFFT)) / fs - PRE) * 1000, 3)
-            if sub and sub["device"]:
-                # measured through the system audio path: neither its volume nor its latency is known
-                mid = (GRID >= 200) & (GRID <= 5000)
-                c["verified"] += float(np.mean((c["predicted"] - c["verified"])[mid]))
-                c["verified_arrival_ms"] = None
-                fc = config.sub(cfg)["crossover"]
-                around = (GRID >= fc / 1.4) & (GRID <= fc * 1.4)
-                missing = float(np.mean((c["predicted"] - c["verified"])[around]))
-                if missing > 2.5 and not any("add up" in n for n in notes):
-                    notes.append(f"Subwoofer and speakers do not add up as predicted around {fc:g} Hz "
-                                 f"({missing:.0f} dB is missing). The delay between the two output devices "
-                                 "was different when the result was measured than when the delay was measured. "
-                                 "Press \"Measure result again\"; if it stays, measure again.")
+            c["bass"]["sum"] = w["fine_m"] - common
+            env = crossover.response_envelope(
+                w["total_m"], w["sub_term_m"], f, GRID, FINE, fs, uncertainty_ms,
+                w["eq_db"], w["trim"] + spk_adj[si][0] - common,
+            )
+            if env is not None:
+                c["predicted_min"] = env["predicted_min"]
+                c["predicted_max"] = env["predicted_max"]
+                c["bass"]["sum_min"] = env["bass_sum_min"] - common
+                c["bass"]["sum_max"] = env["bass_sum_max"] - common
         curves.append(c)
 
+    # Enforce >= 0.5 dB sine-wave digital margin on the measured rounded transfer functions
+    # BEFORE snapshotting `auto`, so TV App (`auto`) never depends on PC manual adjustments.
+    headroom = _enforce_rounded_headroom(speakers, sub, fs, headroom, min_margin_db=0.5)
     auto = copy.deepcopy({"speakers": speakers, "sub": sub})  # as measured, before the changes by hand
     for spk, sa, ws in zip(speakers, spk_adj, way_adj):
         spk["gain"] = round(spk["gain"] + sa[0] - shift, 1)
@@ -461,6 +552,8 @@ def design(cfg, meas, cal=None, verify_irs=None):
         sub["gains"] = [round(g + sub_adj[0], 1) for g in sub["gains"]]
         sub["invert"] = bool(sub["invert"] ^ sub_adj[2])
         sub["delay"] += ms(sub_adj[1])
+    # Re-verify >= 0.5 dB sine margin after manual adjustments (without mutating `auto`).
+    headroom = _enforce_rounded_headroom(speakers, sub, fs, headroom, min_margin_db=0.5)
     early = min([way["delay"] for spk in speakers for way in spk["ways"]] + ([sub["delay"]] if sub else []))
     if early < 0:  # nothing can play before its sound arrives: the others wait instead
         for way in (way for spk in speakers for way in spk["ways"]):
@@ -470,15 +563,136 @@ def design(cfg, meas, cal=None, verify_irs=None):
     if shift:
         notes.append(f"A level is raised by hand, so everything plays {shift:.1f} dB quieter: loud passages "
                      "must not clip. Turn the volume up by as much.")
-    return {"fs": fs, "speakers": speakers, "sub": sub, "curves": curves, "freq": GRID, "target": shape,
-            "headroom": round(headroom, 1), "warnings": meas.get("warnings", []) + notes,
-            "auto": auto, "shift": shift, "changes": count_changes(cfg)}
+    quality["arrivals_ms"] = [
+        {
+            "speaker": spk["name"],
+            "arrival_ms": round(w["arrival"] * 1000.0 / fs, 3),
+            "delay_samples": int(spk["delay"]),
+        }
+        for spk, w in zip(speakers, work)
+    ]
+    result = {"fs": fs, "speakers": speakers, "sub": sub, "sub_analysis": sub_analysis,
+              "quality": {k: v for k, v in quality.items() if k != "valid_indices"},
+              "curves": curves, "freq": GRID, "target": shape,
+              "dual_output_timing": meas.get("dual_output_timing", []),
+              "headroom": round(headroom, 1), "warnings": meas.get("warnings", []) + notes,
+              "auto": auto, "shift": shift, "changes": count_changes(cfg),
+              "_common": float(common)}
+    if verify_irs is not None:
+        attach_verification(result, cfg, meas, cal, verify_irs)
+    return result
+
+
+def _enforce_rounded_headroom(speakers, sub, fs, headroom, min_margin_db=0.5):
+    """Verify final rounded main and worst-phase summed subwoofer transfer functions on a dense
+    65,536-point FFT grid and trim all speaker gains equally if sine margin is below `min_margin_db`.
+    """
+    f_chk = np.fft.rfftfreq(NFFT, 1.0 / fs)
+    f_chk = f_chk[f_chk >= 5.0]
+    h_eqs = []
+    main_peak = 0.0
+    for spk in speakers:
+        h_eq = dsp.response(spk["eq"], fs, f_chk)
+        h_eqs.append(h_eq)
+        spk_lin = 10.0 ** (float(spk["gain"]) / 20.0)
+        for way in spk["ways"]:
+            h_way = dsp.response(way["filters"], fs, f_chk) * (10.0 ** (float(way["gain"]) / 20.0))
+            pk = float(np.max(np.abs(h_eq * spk_lin * h_way)))
+            if pk > main_peak:
+                main_peak = pk
+    sub_peak = 0.0
+    if sub:
+        h_sub_xo = dsp.response(sub["filters"], fs, f_chk)
+        mag_sum = np.zeros(len(f_chk), float)
+        for spk, h_eq, g_sub in zip(speakers, h_eqs, sub["gains"]):
+            gain_lin = 10.0 ** ((float(spk["gain"]) + float(g_sub)) / 20.0)
+            mag_sum += np.abs(h_eq * gain_lin * h_sub_xo)
+        sub_peak = float(np.max(mag_sum))
+    peak_db = float(dsp.db(max(main_peak, sub_peak)))
+    extra_db = math.ceil(max(0.0, peak_db + float(min_margin_db)) * 10.0) / 10.0
+    if extra_db > 0.0:
+        for spk in speakers:
+            spk["gain"] = round(float(spk["gain"]) - extra_db, 1)
+        headroom = float(headroom) + extra_db
+    return float(headroom)
+
+
+def signature(result):
+    """Deterministic fingerprint of the designed DSP filters, gains, delays and crossover.
+
+    Included in the verification cache key so any algorithm change invalidates older checks
+    rather than overlaying them onto a new design.
+    """
+    if not result:
+        return None
+    sub = result.get("sub")
+    return {
+        "fs": result.get("fs"),
+        "headroom": result.get("headroom"),
+        "shift": result.get("shift"),
+        "speakers": [
+            {
+                "gain": s.get("gain"),
+                "delay": s.get("delay"),
+                "eq": s.get("eq"),
+                "ways": [
+                    {k: w.get(k) for k in ("channel", "gain", "delay", "invert", "filters")}
+                    for w in s.get("ways", [])
+                ],
+            }
+            for s in result.get("speakers", [])
+        ],
+        "sub": (
+            {k: sub.get(k) for k in ("channel", "device", "crossover", "filters", "gains", "invert", "delay")}
+            if sub else None
+        ),
+    }
+
+
+def attach_verification(result, cfg, meas, cal=None, verify_irs=None):
+    """Overlay verified impulse responses onto an already-computed design dict in place."""
+    if verify_irs is None or not result:
+        return result
+    fs = int(result["fs"])
+    f = np.fft.rfftfreq(NFFT, 1 / fs)
+    f[0] = 1e-3
+    mic = dsp.calibration_gain(cal, f)
+    common = float(result.get("_common", 0.0))
+    headroom = float(result["headroom"])
+    shift = float(result["shift"])
+    sub = result.get("sub")
+    notes = result.setdefault("warnings", [])
+    for si, c in enumerate(result["curves"]):
+        if si >= len(verify_irs):
+            continue
+        h = np.fft.rfft(verify_irs[si], NFFT) / mic
+        c["verified"] = _smooth_db(f, np.abs(h) ** 2, FINE) - common + headroom + shift
+        f_lo, f_hi = c["range"]
+        win = _arrival_band_window(f, f_lo, f_hi)
+        c["verified_arrival_ms"] = round((_earliest_direct_peak(np.fft.irfft(h * win, NFFT), fs) / fs - PRE) * 1000, 3)
+        if sub and sub["device"]:
+            # measured through the system audio path: neither its volume nor its latency is known
+            mid = (GRID >= 200) & (GRID <= 5000)
+            c["verified"] += float(np.mean((c["predicted"] - c["verified"])[mid]))
+            c["verified_arrival_ms"] = None
+            fc = sub.get("crossover", config.sub(cfg)["crossover"])
+            around = (GRID >= fc / 1.4) & (GRID <= fc * 1.4)
+            diff_around = (c["predicted"] - c["verified"])[around]
+            missing = float(np.mean(diff_around))
+            max_missing = float(np.max(diff_around))
+            if (missing > 2.5 or (missing > 1.2 and max_missing > 5.0)) and not any("add up" in n for n in notes):
+                detail = (f"{missing:.0f} dB is missing" if missing > 2.5
+                          else f"up to {max_missing:.0f} dB is missing")
+                notes.append(f"Subwoofer and speakers do not add up as predicted around {fc:g} Hz "
+                             f"({detail}). A timing change is one possible cause. "
+                             "Press \"Measure result again\" with the microphone in the same position.")
+    return result
 
 
 def to_json(obj):
     """Design -> plain JSON-serialisable structure (curves rounded, NaN -> None)."""
     if isinstance(obj, dict):
-        return {k: to_json(v) for k, v in obj.items()}
+        return {k: to_json(v) for k, v in obj.items() if not str(k).startswith("_")}
     if isinstance(obj, (list, tuple)):
         return [to_json(v) for v in obj]
     if isinstance(obj, np.ndarray):

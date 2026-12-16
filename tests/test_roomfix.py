@@ -228,6 +228,98 @@ def with_sub(request):
     return run(sub_cfg(request.param))
 
 
+def test_polarity_round_trip_recovers_only_matching_verification(with_sub, tmp_path, monkeypatch):
+    from roomfix.server import App
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    audio, meas, d = with_sub
+    app = App(demo=True)
+    app.cfg = sub_cfg(d["sub"]["device"])
+    app.meas = dict(meas, layout=app.layout())
+    app._save_measurement()
+    app.redesign(verify_irs=measure.Measurer(app.cfg, audio).verify(d, meas["levels"]))
+    original = app.design
+    app.apply()
+    app.set_config({"adjust": {"sub": {"invert": True}}})
+    assert app.design["sub"]["invert"] != original["sub"]["invert"]
+    assert "verified" not in app.design["curves"][0] and app.unapplied()
+    app.verification = None  # force a reload from disk
+    app.set_config({"adjust": {"speakers": [{}, {}], "sub": {"invert": False}}})
+    assert not app.unapplied()
+    assert app.design["verified_at"] == original["verified_at"]
+    for curve, previous in zip(app.design["curves"], original["curves"]):
+        np.testing.assert_array_equal(curve["verified"], previous["verified"])
+    app.meas_id = "another measurement"
+    app.redesign()
+    assert "verified_at" not in app.design
+
+
+def test_verification_history_comparison_and_legacy_import(tmp_path, monkeypatch, two_way):
+    from roomfix import verification
+    from roomfix.server import App
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    audio, meas, d = two_way
+    app = App(demo=True)
+    app.meas = dict(meas, layout=app.layout())
+    app._save_measurement()
+    key = app._verification_key()
+    irs = np.asarray(measure.Measurer(app.cfg, audio).verify(d, meas["levels"]))
+    for name in ("verification.npz", "verification-copy.npz"):
+        np.savez(tmp_path / name, irs=irs, key=key, timestamp=123.25)
+    verification.import_legacy()
+    verification.import_legacy()
+    assert len(verification.recordings(key)) == 1
+    app.redesign()
+    original = app.design
+    trace = [{"trace": [{"buffer_difference_ms": 0.125}]}]
+    app.redesign(verify_irs=irs * 0.5, sweeps=trace)
+    app.verification = None
+    app.redesign()
+    assert app.design["earlier_checks"] == [123250000]
+    assert app.design["verification_sweeps"] == trace
+    current = app.design
+    previous = app.comparison(123250000)
+    assert previous["verified_at"] == 123.25 and previous["verification_sweeps"] == []
+    assert app.design is current
+    np.testing.assert_array_equal(previous["curves"][0], original["curves"][0]["verified"])
+    app.meas_id = "unrelated"
+    app.redesign()
+    with pytest.raises(ValueError):
+        app.comparison(123250000)
+
+
+def test_verification_anchor_ignores_later_reflection_and_weak_noise():
+    v = np.zeros(32768)
+    v[220], v[500], v[1028] = 0.1, 0.82, 1
+    assert abs(measure.verification_anchor(v, FS) - 500) <= 1
+    v[1028] = 0.65
+    assert abs(measure.verification_anchor(v, FS) - 500) <= 1
+    assert measure.verification_anchor(np.zeros_like(v), FS) == 0
+
+
+def test_sweep_trace_records_levels_rates_and_closes_on_cancel():
+    from types import SimpleNamespace
+    from roomfix.audio import sweep_trace
+    from roomfix.monitor import Reading
+    closed = []
+    sampled = threading.Event()
+
+    def sample(slot, port):
+        if not port:
+            closed.append(slot)
+        if slot and threading.current_thread().name == "roomfix-sweep-monitor":
+            sampled.set()
+        return Reading(1000 + slot * 24, 1.000012)
+
+    session = SimpleNamespace(ports={"TV": 1, "USB": 2}, sample=sample)
+    with pytest.raises(measure.Cancelled):
+        with sweep_trace(session) as rows:
+            assert sampled.wait(3)
+            raise measure.Cancelled()
+    assert closed == [0, 1] and len(rows) >= 3
+    assert all(r["buffer_difference_ms"] == 0.5 for r in rows)
+    assert rows[0]["outputs"][1]["rate_ppm"] == 12
+
+
 def test_subwoofer_extends_bass_and_blends_with_speakers(with_sub):
     _, _, d = with_sub
     f = d["freq"]
@@ -249,6 +341,8 @@ def test_subwoofer_bass_management_export(with_sub):
     other = cfg["sub"]["device"]
     configs = engine.camilladsp_configs(cfg, d, {cfg["output_device"]: 4, other: 2})
     assert [dev for dev, _ in configs] == ([cfg["output_device"], other] if other else [cfg["output_device"]])
+    for _, conf in configs:
+        assert conf["devices"].get("adjust_period") == (engine.DUAL_ADJUST_PERIOD if other else None)
     x = np.random.default_rng(0).standard_normal((FS // 2, 2)) * 0.1
     out = {dev: engine.simulate(conf, x, FS) for dev, conf in configs}
     main = out[cfg["output_device"]]
@@ -441,6 +535,30 @@ def test_latency_between_output_devices_is_compensated():
     audio, meas, d = run(sub_cfg("Second DAC"), engine_latency_ms=(40.0, 160.0))
     assert d["sub"]["delay"] < 0.005 * FS
     assert all(abs(w["delay"] / FS * 1000 - 120) < 8 for s in d["speakers"] for w in s["ways"])
+
+
+def test_dual_output_timing_keeps_the_buffer_change_per_position():
+    cfg = sub_cfg("Second DAC")
+    cfg["positions"] = 2
+    audio = sim.SimAudio(cfg)
+    play = audio.system_playrec
+
+    def play_with_buffer_change(*args, **kwargs):
+        recordings, readings = play(*args, **kwargs)
+        for sweep in readings:
+            sweep["after"]["Second DAC"] += 96
+        return recordings, readings
+
+    audio.system_playrec = play_with_buffer_change
+    meas = measure.Measurer(cfg, audio).measure()
+    timing = meas["dual_output_timing"]
+    assert [entry["position"] for entry in timing] == [1, 2]
+    for entry, offset in zip(timing, meas["offsets"]["sub"]):
+        assert entry["buffer_samples"]["before"]["Second DAC"] == 1024
+        assert entry["buffer_samples"]["after"]["Second DAC"] == 1120
+        assert entry["relative_buffer_change_ms"] == pytest.approx(2)
+        assert entry["adjusted_offset_ms"] == pytest.approx(offset * 1000 / FS)
+        assert entry["raw_offset_ms"] - entry["adjusted_offset_ms"] == pytest.approx(1)
 
 
 def test_subwoofer_validation():
@@ -952,3 +1070,57 @@ def test_server_hardening_headers_and_bad_json(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_dsp_smooth_log_weighted_and_pole_radius():
+    fs = 48000
+    f = np.fft.rfftfreq(design.NFFT, 1 / fs)
+    f[0] = 1e-3
+    hpf_power = 1.0 / (1.0 + (40.0 / f) ** 8)
+    hpf_power[0] = 0.0
+    sm = dsp.smooth(f, hpf_power, np.array([40.0]), 1.0)[0]
+    assert abs(10 * np.log10(sm) - (-3.08)) < 0.08
+    assert dsp.pole_radius({"type": "Peaking", "freq": 100.0, "q": 4.0, "gain": -6.0}, fs) < 0.999999
+
+
+def test_sub_offset_ignores_sub_rolloff_when_crossover_is_low():
+    cfg = copy.deepcopy(config.DEFAULT)
+    cfg["sub"] = dict(config.DEFAULT["sub"], enabled=True, device="", channel=2, crossover=100.0)
+    audio = sim.SimAudio(cfg)
+    meas = measure.Measurer(cfg, audio).measure()
+    d_hi = design.design(cfg, meas)
+    cfg_lo = copy.deepcopy(cfg)
+    cfg_lo["sub"]["crossover"] = 60.0
+    d_lo = design.design(cfg_lo, meas)
+    assert abs(d_lo["sub"]["gains"][0] - d_hi["sub"]["gains"][0]) < 4.0
+
+
+def test_natural_hf_preserves_bass_target_and_summary(two_way, tmp_path, monkeypatch):
+    from roomfix import server
+    audio, meas, _ = two_way
+    cfg = copy.deepcopy(audio.cfg)
+    cfg["target"]["natural_hf"] = True
+    d = design.design(cfg, meas)
+    base_shape = design.target_curve(d["freq"], cfg["target"])
+    low = d["freq"] <= 400.0
+    assert np.allclose(d["target"][low], base_shape[low], atol=1e-6)
+    monkeypatch.setenv("ROOMFIX_HOME", str(tmp_path))
+    app = server.App(demo=True)
+    app.cfg["target"]["natural_hf"] = True
+    assert "natural treble" in app.summary()
+
+
+def test_fast_level_starts_at_max_and_backs_off_on_clipping():
+    cfg = config.demo()
+    cfg["fast_level"] = True
+    cfg["max_level_db"] = -24.0
+    # Non-clipping: 1 burst per driver (plus 1 ambient capture)
+    audio = sim.SimAudio(cfg)
+    levels = measure.Measurer(cfg, audio).find_levels()
+    assert all(v == -24.0 for v in levels.values())
+    assert len(audio.history) == 1 + len(cfg["speakers"]) * len(cfg["ways"])
+    # Clipping at -12 dBFS (+20 dB hot mic): backs off safely without exceeding ceiling
+    cfg["max_level_db"] = -12.0
+    hot = sim.SimAudio(cfg, windows_volume_db=(20.0, 20.0))
+    levels_hot = measure.Measurer(cfg, hot).find_levels()
+    assert all(v < -12.0 for v in levels_hot.values())

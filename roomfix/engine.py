@@ -10,30 +10,37 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-import numpy as np
 import yaml
 
-from . import config, dsp
+from . import config
 
 CAMILLA_URL = "https://github.com/HEnquist/camilladsp/releases/download/v4.1.3/camilladsp-windows-amd64.zip"
 CAMILLA_SHA256 = "cfd8d7ae8318d9a8cd3b64850fe3114ea348e766eb14d241fae7d54ffa0c65f9"
 APO_CHANNELS = ["L", "R", "C", "SUB", "RL", "RR", "SL", "SR"]
 WINDOWS = sys.platform == "win32"
 TARGET_LEVEL = 1024  # playback buffer level (samples) every engine is held at
+# Always-on dual-output engines use CamillaDSP's designed 10 s averaging period so
+# 10 ms (480-sample) WASAPI vs 1024-sample chunk beat noise averages out over ~470 chunks
+# (10x lower proportional gain -> calm ~2-5 ppm tracking, no 1 s hunting or -5000 ppm windup).
+# Temporary cold-start sync engines (fallback only) use 2 s so they still converge in ~30 s.
+DUAL_ADJUST_PERIOD = 10  # seconds per CamillaDSP rate-controller step (always-on playback)
+SYNC_ADJUST_PERIOD = 2   # seconds per step for temporary cold-start fallback engines
 
 
 # ---- config text ---------------------------------------------------------
-def _devices(cfg, fs, device, channels, n_in, synced):
+def _devices(cfg, fs, device, channels, n_in, synced, adjust_period=None):
     """The devices section. synced: several engines must keep a fixed delay between them."""
     dev = {"samplerate": fs, "chunksize": 1024, "enable_rate_adjust": True,
+           "volume_ramp_time": 100,
            "resampler": {"type": "AsyncSinc", "profile": "Balanced"},
            "capture": {"type": "Wasapi", "channels": n_in, "device": cfg["capture_device"] or None,
                        "loopback": bool(cfg["capture_loopback"])},
            "playback": {"type": "Wasapi", "channels": channels, "device": device or None, "exclusive": True}}
     if synced:
         # the latency of an engine is chunk + buffer level. Holding every engine at the same
-        # level, and getting there quickly after a start, keeps the devices aligned.
-        dev.update(target_level=TARGET_LEVEL, adjust_period=2)
+        # level keeps the devices aligned without drifting.
+        dev.update(target_level=TARGET_LEVEL,
+                   adjust_period=DUAL_ADJUST_PERIOD if adjust_period is None else adjust_period)
     return dev
 
 
@@ -188,7 +195,7 @@ def sync_configs(cfg, ref, sub, ref_db, sub_db, channels=None):
             pipeline.append({"type": "Filter", "channels": [drv["channel"]], "names": list(filters)})
         result.append((device, {
             "title": "roomfix delay measurement",
-            "devices": _devices(cfg, cfg["sample_rate"], device, n_out, 2, True),
+            "devices": _devices(cfg, cfg["sample_rate"], device, n_out, 2, True, adjust_period=SYNC_ADJUST_PERIOD),
             "mixers": {"sync": {"channels": {"in": 2, "out": n_out}, "mapping": [
                 {"dest": drv["channel"], "sources": [{"channel": source, "gain": gain}]}]}},
             "filters": filters,
@@ -199,6 +206,9 @@ def sync_configs(cfg, ref, sub, ref_db, sub_db, channels=None):
 
 def simulate(conf, x, fs):
     """Run x [samples, inputs] through a configuration the way CamillaDSP does (simulator, tests)."""
+    import numpy as np
+    from . import dsp
+
     y = np.asarray(x, float)
     for step in conf["pipeline"]:
         if step["type"] == "Mixer":
@@ -570,7 +580,7 @@ def _started(status):
     return active + "."
 
 
-def camilla_start(files, ports, cancel=None):
+def camilla_start(files, ports, cancel=None, gain=None):
     """Start one engine per configuration file, without supervision (for measuring).
     ports: websocket ports, to query the engines."""
     _check(files)
@@ -578,7 +588,8 @@ def camilla_start(files, ports, cancel=None):
     for i, path in enumerate(files):
         log = path.with_suffix(".log")
         port = ["-p", str(ports[i])] if ports else []
-        procs.append((log, subprocess.Popen([str(_exe()), *port, "-o", str(log), str(path)],
+        level = [] if gain is None else [f"--gain={gain}"]
+        procs.append((log, subprocess.Popen([str(_exe()), *port, *level, "-o", str(log), str(path)],
                                             creationflags=0x08000000 | 0x00000008, close_fds=True)))  # no window, detached
     if cancel is not None:
         if cancel.wait(2.0):
@@ -640,14 +651,47 @@ def _request(port, command):
         return None
 
 
+class BufferWindow:
+    """Five consecutive relative buffer readings at RoomFix's 48 kHz sample rate."""
+
+    def __init__(self):
+        self.differences = []
+        self.near_target = []
+
+    def update(self, samples, require_target=True):
+        if len(samples) != 2 or any(v is None or v <= 0 for v in samples):
+            self.differences.clear()
+            self.near_target.clear()
+            return False
+        delta = samples[1] - samples[0]
+        self.differences = (self.differences + [delta])[-5:]
+        near = all(abs(v - TARGET_LEVEL) < 0.06 * TARGET_LEVEL for v in samples)
+        self.near_target = (self.near_target + [near and abs(delta) <= 48])[-5:]
+        gaps = self.differences
+        if len(gaps) < 5:
+            return False
+        if not require_target:
+            # Timing calibration compensates for the actual buffer levels.
+            return max(map(abs, gaps)) <= 48 and max(gaps) - min(gaps) <= 36
+        # Verification tolerates one noisy reading. Require the latest pair and
+        # three others within 1 ms, and reject sustained drift across the window.
+        drift = abs(sum(gaps[-2:]) - sum(gaps[:2])) / 2
+        ordered = sorted(gaps)
+        spread = min(ordered[3] - ordered[0], ordered[4] - ordered[1])
+        return (self.near_target[-1] and sum(self.near_target) >= 4
+                and max(map(abs, gaps)) <= 72 and spread <= 36 and drift <= 24)
+
+
 class session:
     """Temporary engines, to measure through the system audio path. Stops them on exit."""
 
-    def __init__(self, configs, cancel=None):
+    def __init__(self, configs, cancel=None, gain=None):
+        self.gain = gain
         self.configs, self.cancel = configs, cancel
 
     def __enter__(self):
         import socket
+        from . import monitor
         if self.cancel and self.cancel.is_set():
             from .measure import Cancelled
             raise Cancelled()
@@ -657,35 +701,66 @@ class session:
                 sock.bind(("127.0.0.1", 0))
                 self.ports[device] = sock.getsockname()[1]
             files.append(config.data_dir() / f"measure_{i + 1}.yml")
-            files[-1].write_text(yaml.safe_dump(conf, sort_keys=False), encoding="utf-8")
+            # Temporary cold-start engines use the faster 2 s sync period so they settle within 90 s.
+            temp_conf = conf
+            if (conf.get("devices") or {}).get("adjust_period") == DUAL_ADJUST_PERIOD:
+                import copy
+                temp_conf = copy.deepcopy(conf)
+                temp_conf["devices"]["adjust_period"] = SYNC_ADJUST_PERIOD
+            files[-1].write_text(yaml.safe_dump(temp_conf, sort_keys=False), encoding="utf-8")
         _download()
+        self.sample, _ = monitor.reader()
         camilla_stop()
-        camilla_start(files, list(self.ports.values()), cancel=self.cancel)
+        try:
+            camilla_start(files, list(self.ports.values()), cancel=self.cancel, gain=self.gain)
+            if self.gain is not None:
+                for port in self.ports.values():
+                    if _ws(port, "GetVolume") != self.gain:
+                        raise RuntimeError("Could not confirm the verification volume on both outputs.")
+        except BaseException:
+            camilla_stop()
+            raise
         return self
 
     def __exit__(self, *exc):
+        for slot in range(len(self.ports)):
+            self.sample(slot, 0)
         camilla_stop()
         return False
 
     def buffers(self):
         """Playback buffer level of each engine: {device: samples, or None}."""
-        return {device: _ws(port, "GetBufferLevel") for device, port in self.ports.items()}
+        levels = {}
+        for slot, (device, port) in enumerate(self.ports.items()):
+            reading = self.sample(slot, port)
+            # A persistent connection may have closed while the sweep played.
+            value = reading.samples or _ws(port, "GetBufferLevel")
+            levels[device] = int(value) if value and value > 0 else None
+        return levels
 
-    def settle(self, timeout=90.0, cancel=None):
-        """Wait until every engine holds its buffer at the target level (stable latency)."""
+    def settle(self, timeout=90.0, cancel=None, stable_only=False, on_wait=None):
+        """Wait for the playback buffers, or raise before measuring with unstable timing."""
         cancel = cancel or self.cancel
-        good, end = 0, time.monotonic() + timeout
-        while good < 4 and time.monotonic() < end:
+        window = BufferWindow()
+        levels = {}
+        start = time.monotonic()
+        end = start + timeout
+        while time.monotonic() < end:
             if cancel is not None:
                 if cancel.wait(1.0):
                     from .measure import Cancelled
                     raise Cancelled()
             else:
                 time.sleep(1.0)
-            levels = list(self.buffers().values())
-            ok = all(v is not None and abs(v - TARGET_LEVEL) < 0.06 * TARGET_LEVEL for v in levels)  # 1.3 ms
-            good = good + 1 if ok else 0
-        return good >= 4
+            levels = self.buffers()
+            if window.update(list(levels.values()), require_target=not stable_only):
+                return True
+            if on_wait:
+                on_wait(round(time.monotonic() - start), timeout, list(levels.values()))
+        expected = "steady playback buffers" if stable_only else f"playback buffers near {TARGET_LEVEL} samples"
+        reported = ", ".join(f"{device}: {value} samples" if value is not None else f"{device}: no reading"
+                             for device, value in levels.items()) or "no readings"
+        raise TimeoutError(f"Timed out waiting for {expected}. Last readings: {reported}.")
 
 
 # ---- public --------------------------------------------------------------
@@ -702,16 +777,28 @@ def engine_files(cfg, design, channels=None):
     return files
 
 
-def _put(files):
-    """Put new engine files in place of the applied ones. CamillaDSP checks them first: if it
-    refuses one, the applied correction stays as it is."""
+def _put(files, backend="camilladsp"):
+    """Put new engine files in place of the applied ones. Validates YAML configs first: if
+    rejected, the applied correction stays as it is."""
     staged = {path: path.with_name(path.name + ".new") for path in files}
     try:
         for path, text in files.items():
             staged[path].write_text(text, encoding="utf-8")
-        if WINDOWS and any(path.suffix == ".yml" for path in files):
-            _download()
-            _check([tmp for path, tmp in staged.items() if path.suffix == ".yml"])
+        yml_tmps = [tmp for path, tmp in staged.items() if path.suffix == ".yml"]
+        if WINDOWS and yml_tmps:
+            if backend == "rust":
+                from . import monitor
+                import numpy as np
+                if monitor.native_dsp() is not None:
+                    for tmp in yml_tmps:
+                        conf = yaml.safe_load(tmp.read_text(encoding="utf-8"))
+                        n_in = int((conf.get("devices") or {}).get("capture", {}).get("channels", 2))
+                        monitor.dsp_offline_process(conf, np.zeros((16, n_in), dtype=np.float64))
+                elif _exe().is_file():
+                    _check(yml_tmps)
+            else:
+                _download()
+                _check(yml_tmps)
     except Exception:
         for tmp in staged.values():
             tmp.unlink(missing_ok=True)
@@ -730,10 +817,10 @@ def apply(cfg, design, channels=None, written=None):
 
     A running supervisor reloads its engines, which takes effect without a pause while the
     output devices stay the same; otherwise it is started."""
-    if cfg["backend"] == "camilladsp" and WINDOWS and not cfg["capture_device"]:
+    if config.is_pipeline_backend(cfg["backend"]) and WINDOWS and not cfg["capture_device"]:
         raise RuntimeError("Select the system audio source in Setup first.")
     files = engine_files(cfg, design, channels)
-    _put(files)
+    _put(files, backend=cfg["backend"])
     if written:
         written(list(files))
     return switch_to_files(cfg)
@@ -784,7 +871,7 @@ class paused:
     def __enter__(self):
         if not WINDOWS:
             return self
-        if self.cfg["backend"] == "camilladsp":
+        if config.is_pipeline_backend(self.cfg["backend"]):
             from . import supervisor
             if camilla_running() or supervisor.request("/api/status") is not None:
                 camilla_stop()
@@ -802,8 +889,8 @@ class paused:
         if self.resume:
             try:
                 self.resume()
-            except Exception:
-                pass
+            except Exception as error:
+                raise RuntimeError(f"Could not restore playback. Apply the correction again. {error}") from error
         return False
 
 
@@ -826,7 +913,10 @@ def set_playback(path, body):
 def status(cfg):
     if not WINDOWS:
         return "demo"
-    if cfg["backend"] == "camilladsp":
+    if config.is_pipeline_backend(cfg["backend"]):
+        if cfg["backend"] == "rust":
+            st = playback()
+            return "on" if (st and st.get("enabled") and any(e.get("status") == "running" for e in st.get("engines") or [])) else "off"
         return "on" if camilla_running() else "off"
     path = (eqapo_dir() or Path()) / "roomfix.txt"
     return "on" if path.exists() and "Channel:" in path.read_text(encoding="utf-8", errors="replace") else "off"

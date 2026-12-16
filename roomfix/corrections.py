@@ -26,7 +26,11 @@ from pathlib import Path
 from . import config
 
 HISTORY = 20
-ENGINE_FILES = {"camilladsp": ("camilladsp*.yml", "tvapp*.yml"), "equalizerapo": ("equalizerapo.txt",)}
+ENGINE_FILES = {
+    "camilladsp": ("camilladsp*.yml", "tvapp*.yml"),
+    "rust": ("camilladsp*.yml", "tvapp*.yml"),
+    "equalizerapo": ("equalizerapo.txt",),
+}
 SETTINGS = ("target", "crossover", "adjust")  # the parts of the settings a correction keeps
 NAME_MAX = 60
 
@@ -67,7 +71,10 @@ def settings_of(cfg):
     """What a correction keeps of the settings. Not the devices or channels: those are the
     setup, which the measurement belongs to."""
     kept = {key: cfg.get(key) for key in SETTINGS}
-    kept["sub_crossover"] = (cfg.get("sub") or {}).get("crossover")
+    sub = cfg.get("sub") or {}
+    kept["sub_crossover"] = sub.get("crossover")
+    kept["sub_timing_uncertainty_ms"] = sub.get("timing_uncertainty_ms")
+    kept["sub_auto_crossover"] = bool(sub.get("auto_crossover", False))
     tv = cfg.get("tv_app") or {}
     kept["tv_app"] = {k: tv.get(k) for k in ("speakers", "delay_ms", "invert", "gain_db")}
     return json.loads(json.dumps(kept))
@@ -77,9 +84,12 @@ def restore_settings(cfg, kept):
     """Put a correction's settings back into cfg (in place)."""
     for key in SETTINGS:
         if kept.get(key) is not None:
-            cfg[key] = kept[key]
+            base = json.loads(json.dumps(config.DEFAULT[key]))
+            cfg[key] = {**base, **kept[key]} if isinstance(base, dict) and isinstance(kept[key], dict) else kept[key]
     if kept.get("sub_crossover") is not None:
         cfg["sub"]["crossover"] = kept["sub_crossover"]
+    cfg["sub"]["timing_uncertainty_ms"] = kept.get("sub_timing_uncertainty_ms")
+    cfg["sub"]["auto_crossover"] = bool(kept.get("sub_auto_crossover", False))
     if kept.get("tv_app"):
         cfg["tv_app"].update({k: v for k, v in kept["tv_app"].items() if v is not None})
 
@@ -252,8 +262,9 @@ def use(cid, backend=None, folder=None):
     the engines: the caller does). backend: the playback engine in use. Returns its meta."""
     meta = get(cid)
     kind = meta.get("backend") or "camilladsp"
-    if backend and kind != backend:
-        raise ValueError("this correction was made for " + ("Equalizer APO" if kind == "equalizerapo" else "CamillaDSP")
+    compatible = (kind == backend) or (config.is_pipeline_backend(kind) and config.is_pipeline_backend(backend))
+    if backend and not compatible:
+        raise ValueError("this correction was made for " + ("Equalizer APO" if kind == "equalizerapo" else "CamillaDSP / Rust")
                          + ": choose that playback engine in Setup first")
     folder = Path(folder or config.data_dir())
     files = live_files(_root() / cid, kind)

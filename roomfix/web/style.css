@@ -70,12 +70,28 @@ td.num { font-variant-numeric: tabular-nums; }
 .now { font-size: 17px; font-weight: 600; min-height: 1.5em; }
 .prompt { border: 1px solid var(--s1); border-radius: 8px; padding: 4px 14px 14px; margin-top: 10px; }
 .result { font-weight: 600; }
-.result.bad { color: var(--bad); }
+.result.bad, p.bad { color: var(--bad); }
+.quality-info {
+  margin: 8px 0; padding: 8px 12px; border-left: 3px solid var(--bad);
+  background: var(--shade); border-radius: 4px; font-size: 13.5px;
+}
+.quality-info p { margin: 2px 0; }
+.sub-analysis {
+  margin-top: 16px; padding: 12px 14px; border: 1px solid var(--grid);
+  border-radius: 8px; background: var(--page); font-size: 13.5px;
+}
+.sub-analysis h4 { margin: 0 0 6px; font-size: 14.5px; }
+.sub-analysis p { margin: 4px 0; }
+.sub-analysis details { margin-top: 8px; }
+.sub-analysis tr.active td { background: var(--shade); font-weight: 600; }
+.sub-analysis tr.rec td:first-child::after { content: " · best"; color: var(--good); font-size: 12px; font-weight: 500; }
+.sub-analysis button { padding: 3px 9px; font-size: 12.5px; }
 .chart { margin-top: 18px; }
 .chart h4 { margin: 0; font-size: 15px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--ink2); margin: 4px 0; }
 .legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 6px; }
 .legend i.dash { border-top-style: dashed; }
+.legend i.band { height: 10px; border: 1px solid; opacity: .55; vertical-align: -1px; }
 svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
 svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tip {
@@ -85,6 +101,7 @@ svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nu
 }
 .tip b { display: block; margin-bottom: 2px; }
 .tip i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 6px; }
+.tip i.band { height: 8px; opacity: .45; }
 .tip span { float: right; margin-left: 14px; color: var(--ink); }
 .tip div { color: var(--ink2); }
 [hidden] { display: none !important; }

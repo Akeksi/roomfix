@@ -10,13 +10,14 @@ import threading
 import time
 import zlib
 
-import numpy as np
+from pathlib import Path
 
-from . import __version__, config, corrections, osd
+from . import __version__, config, corrections
 
 log = logging.getLogger("roomfix.engine")
 COLORS = {"on": (62, 206, 150), "muted": (245, 172, 54), "waiting": (240, 92, 92), "off": (192, 198, 204)}
-OUTLINE = np.array((12.0, 17.0, 20.0))
+STATE_INDEX = {"on": 0, "muted": 1, "waiting": 2, "off": 3}
+
 
 
 def source_name(status):
@@ -53,7 +54,9 @@ def correction_label(cid):
 def _picture(state, size):
     """A rounded loudspeaker as RGBA [size, size, 4] with a dark outline and soft shadow
     so every state reads clearly on both light and dark Windows taskbars."""
+    import numpy as np
     from . import logo
+    outline = np.array((12.,17.,20.))
     y, x = (np.mgrid[0:size, 0:size] + 0.5) / size
     px = 1.0 / size
 
@@ -94,8 +97,8 @@ def _picture(state, size):
 
     # Composite in premultiplied alpha: shadow -> dark outline -> colored fill
     out_a = shadow_a
-    out_rgb = OUTLINE * shadow_a[..., None]
-    out_rgb = OUTLINE * rim_a[..., None] + out_rgb * (1.0 - rim_a[..., None])
+    out_rgb = outline * shadow_a[..., None]
+    out_rgb = outline * rim_a[..., None] + out_rgb * (1.0 - rim_a[..., None])
     out_a = rim_a + out_a * (1.0 - rim_a)
     out_rgb = fill_col * fill_a[..., None] + out_rgb * (1.0 - fill_a[..., None])
     out_a = fill_a + out_a * (1.0 - fill_a)
@@ -104,17 +107,31 @@ def _picture(state, size):
     return np.concatenate([rgb, (out_a * 255.0)[..., None]], axis=-1).round().clip(0, 255).astype(np.uint8)
 
 
-def _png(img):
+def _picture_bytes(state, size):
+    """Straight RGBA bytes `[size * size * 4]` for a tray state, rendered in Rust when available."""
+    from . import monitor
+    raw = monitor.tray_icon_rgba(STATE_INDEX[state], size)
+    if raw is not None:
+        return raw
+    return _picture(state, size).tobytes()
+
+
+def _png_bytes(rgba, size):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = b"".join(b"\0" + row.tobytes() for row in img)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", img.shape[1], img.shape[0], 8, 6, 0, 0, 0))
+    stride = size * 4
+    rows = b"".join(b"\0" + rgba[y * stride:(y + 1) * stride] for y in range(size))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def _png(img):
+    return _png_bytes(img.tobytes(), img.shape[0])
 
 
 def icon_file(state, sizes=(16, 20, 24, 32, 48)):
     """Windows .ico data of the icon for a state."""
-    images = [_png(_picture(state, s)) for s in sizes]
+    images = [_png_bytes(_picture_bytes(state, s), s) for s in sizes]
     head, offset = struct.pack("<HHH", 0, 1, len(images)), 6 + 16 * len(images)
     for size, data in zip(sizes, images):
         head += struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(data), offset)
@@ -362,8 +379,10 @@ class Tray:
             return
         if state not in self.icons:
             size = self.u.GetSystemMetrics(49)  # small icon, in pixels of this screen (40 at 250 %)
-            path = config.data_dir() / f"icon_{state}.ico"
-            path.write_bytes(icon_file(state, sizes=(size,)))  # drawn at that size, not enlarged
+            path = Path(__file__).with_name("icons") / f"icon_{state}.ico"
+            if not path.is_file():
+                path = config.data_dir() / path.name
+                path.write_bytes(icon_file(state, sizes=(size,)))
             self.icons[state] = self.u.LoadImageW(None, str(path), 1, size, size, 0x10)
         data = self._data()
         data.flags, data.message, data.icon, data.tip = 1 | 2 | 4, WM_ICON, self.icons[state], text[:127]
@@ -451,7 +470,7 @@ class Tray:
                 item(top, SOURCE_ITEMS.get(name, sources[name]),
                      lambda name=name: self._act(lambda: self.sup.set_source(name)), checked=status["source"] == name)
             u.AppendMenuW(top, MF_SEPARATOR, 0, None)
-        saved = [e for e in corrections.presets() if e["backend"] == "camilladsp"]
+        saved = [e for e in corrections.presets() if config.is_pipeline_backend(e["backend"])]
         if any(e["name"] for e in saved):  # presets to choose from
             pick = menu()
             for e in saved:
@@ -537,14 +556,13 @@ class Tray:
         return self._osd_surf
 
     def _osd_text_mask(self, label, lay):
-        """Render `label` with grayscale GDI anti-aliasing into a float mask `[h, w]` in `[0, 1]`."""
+        """Render `label` with grayscale GDI anti-aliasing into 1-byte-per-pixel mask bytes."""
         w, h = lay["w"], lay["h"]
         key = (label, w, h, lay["has_bar"])
         if self._osd_mask_key == key and self._osd_mask is not None:
             return self._osd_mask
         _, _, hdc, _, _, ptr = self._osd_surface(w, h)
-        buf = np.ctypeslib.as_array((ctypes.c_ubyte * (h * w * 4)).from_address(ptr)).reshape(h, w, 4)
-        buf.fill(0)
+        ctypes.memset(ptr, 0, h * w * 4)
         old = self.g.SelectObject(hdc, self.font)
         self.g.SetBkMode(hdc, 1)
         self.g.SetTextColor(hdc, 0xFFFFFF)
@@ -553,7 +571,7 @@ class Tray:
         flags = 0x4 | 0x20 | 0x8000 | (0x2 if lay["has_bar"] else 0x0)
         self.u.DrawTextW(hdc, label, -1, ctypes.byref(self.w.RECT(l, t, r, b)), flags)
         self.g.SelectObject(hdc, old)
-        mask = buf[..., 1].astype(np.float32) * (1.0 / 255.0)
+        mask = ctypes.string_at(ptr, h * w * 4)[1::4]
         self._osd_mask_key, self._osd_mask = key, mask
         return mask
 
@@ -571,6 +589,7 @@ class Tray:
 
     def _osd_present(self, alpha, y_offset):
         """Composite (only when content changed) and push to DWM via `UpdateLayeredWindow`."""
+        from . import osd
         has_bar = self._osd_shown_bar is not None
         tw = None if has_bar else self._osd_measure_text(self._osd_label)
         lay = osd.layout(self._osd_label, has_bar, self.scale, text_width=tw)
@@ -579,10 +598,10 @@ class Tray:
         render_key = (self._osd_label, bar_key, self._osd_muted, w, h)
         if self._osd_rendered != render_key:
             mask = self._osd_text_mask(self._osd_label, lay)
-            bgra = osd.render_osd(self._osd_label, self._osd_shown_bar, scale=self.scale,
-                                  muted=self._osd_muted, text_mask=mask, text_width=tw)
+            bgra, _ = osd.render_osd_bytes(self._osd_label, self._osd_shown_bar, scale=self.scale,
+                                           muted=self._osd_muted, text_mask=mask, text_width=tw)
             _, _, hdc, _, _, ptr = self._osd_surface(w, h)
-            ctypes.memmove(ptr, bgra.ctypes.data, bgra.nbytes)
+            ctypes.memmove(ptr, bgra, len(bgra))
             self._osd_rendered = render_key
         else:
             _, _, hdc, _, _, _ = self._osd_surface(w, h)

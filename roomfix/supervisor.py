@@ -24,17 +24,19 @@ import logging.handlers
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
 
-from . import config, corrections, engine
+from . import clock_memory, config, corrections, engine, monitor
 
 PORT = 8136  # of the HTTP API, if free. The one in use is in engine.json.
 MIN_DB, MAX_DB = -60.0, 0.0
@@ -45,6 +47,15 @@ RETRY_MIN, RETRY_MAX = 2.0, 30.0  # seconds before a failed engine is started ag
 # the way (AdGuard resets connections to 127.0.0.1) or come back late when the computer is
 # busy, and starting the engine again for it cuts the sound for a moment.
 HUNG_S, HUNG_MISSES = 10.0, 3
+# CamillaDSP's rate controller can wind up its integrator after a large transient capture
+# spike (pegging at ±5000 ppm) and get trapped in a repeating ~5 s buffer-underrun cycle
+# because underrun restarts do not reset the rate controller. Recover that engine alone
+# once it stays saturated well beyond any physical DAC clock error, with cooldown.
+RATE_WARMUP_S = 30.0
+RATE_SAT_PPM = 2000.0
+RATE_SAT_S = 20.0
+RATE_WRONG_SIGN_S = 8.0
+RATE_COOLDOWN_S = 90.0
 SOURCES = {"pc": "PC", "tv_app": "TV App"}
 SIGNAL_DB = -80.0  # a peak above this on the S/PDIF input is sound
 QUIET_S = 10.0  # seconds without sound before "no signal" is shown
@@ -108,12 +119,16 @@ def _inputs():
 class Engine:
     """One CamillaDSP process. Only the supervisor's loop starts and stops it."""
 
-    def __init__(self, sup, path, port, listen=False):
-        self.sup, self.path, self.port = sup, path, port
+    def __init__(self, sup, path, port, listen=False, slot=0):
+        self.sup, self.path, self.port, self.slot = sup, path, port, slot
         self.proc, self.status, self.detail = None, "stopped", ""
         self.next_try, self.retry, self.started = 0.0, RETRY_MIN, 0.0
         self.answered, self.misses = 0.0, 0  # when it last answered; questions unanswered since
         self.sent = None  # (volume, mute) the engine has
+        self.clipped = 0
+        self._rate_sat_since = None
+        self._rate_wrong_since = None
+        self._last_rate_recovery = -1e9
         # listen: tell when no sound arrives (the TV's S/PDIF input; silence on the virtual
         # cable just means that nothing plays). signal: True, False, or None = not known.
         self.listen, self.signal, self.heard = listen, None, 0.0
@@ -148,9 +163,18 @@ class Engine:
             elif found != dev["device"]:
                 log.info("%s is now called %s", dev["device"], found)
                 dev["device"], renamed = found, True
-        if renamed:
+        # Upgrade only the live copy of RoomFix's older dual-output presets (adjust_period 1/2/3 -> 10).
+        devices = conf["devices"]
+        upgrade = (len(self.sup.engines) == 2 and conf.get("title") in ("roomfix", "roomfix TV App")
+                   and devices.get("target_level") == engine.TARGET_LEVEL
+                   and devices.get("adjust_period") in (1, 2, 3)
+                   and devices.get("adjust_period") != engine.DUAL_ADJUST_PERIOD
+                   and devices.get("enable_rate_adjust") is True)
+        if upgrade:
+            devices["adjust_period"] = engine.DUAL_ADJUST_PERIOD
+        if renamed or upgrade:
             self.device = self._playback(conf).get("device") or ""
-            self.path.write_text(yaml.safe_dump(conf, sort_keys=False), encoding="utf-8")
+            config.write_text(self.path, yaml.safe_dump(conf, sort_keys=False))
         return missing
 
     def _start(self, now):
@@ -166,8 +190,9 @@ class Engine:
             volume, mute = self.sup.volume, self.sup.mute
         self.proc = self.sup.spawn(self.path, self.port, volume, mute)
         self.sent, self.started, self.status, self.detail = (volume, mute), now, "starting", ""
-        self.answered, self.misses = now, 0  # (it has this long to open its API)
+        self.answered, self.misses, self.clipped = now, 0, 0  # (it has this long to open its API)
         self.signal, self.heard = None, now
+        self._rate_sat_since = self._rate_wrong_since = None
 
     def _failed(self, now, why):
         log.warning("engine for %s %s; next try in %.0f s", self.device or self.path.name, why, self.retry)
@@ -182,11 +207,19 @@ class Engine:
         except (OSError, StopIteration):
             return ""
 
+    def _native(self):
+        """Use the persistent Rust WebSocket client unless `sup.ask` was replaced (e.g. tests)."""
+        return monitor.native_control() if self.sup.ask is engine._request else None
+
     def stop(self):
         """Ask CamillaDSP to exit, which closes the audio device properly; kill it if it does not."""
         proc, self.proc, self.sent = self.proc, None, None
+        ctrl = self._native()
         if proc is not None and proc.poll() is None:
-            self.sup.ask(self.port, "Exit")
+            if ctrl is not None:
+                ctrl.engine_command_v1(self.slot, self.port, 2)  # Exit + close slot
+            else:
+                self.sup.ask(self.port, "Exit")
             try:
                 proc.wait(3)
             except subprocess.TimeoutExpired:
@@ -194,6 +227,9 @@ class Engine:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(3)
+        elif ctrl is not None:
+            ctrl.engine_poll_v1(self.slot, 0, 0)
+        self._rate_sat_since = self._rate_wrong_since = None
         self.status, self.detail, self.signal = "stopped", "", None
 
     def restart(self, now):
@@ -220,9 +256,24 @@ class Engine:
         if missing:
             log.info("the new configuration needs %s, which is not connected", missing)
             return self.restart(now)
-        reply = self.sup.ask(self.port, "Reload")
+        with self.sup.lock:
+            unmuted = not self.sup.mute
+        ctrl = self._native()
+        if unmuted:
+            if ctrl is not None:
+                ctrl.engine_command_v1(self.slot, self.port, 3)  # SetMute(true)
+            else:
+                self.sup.ask(self.port, {"SetMute": True})
+            if self.sup.clock is time.monotonic:
+                time.sleep(0.11)
+        if ctrl is not None:
+            reloaded = bool(ctrl.engine_command_v1(self.slot, self.port, 1))  # Reload
+            reply = {"result": "Ok"} if reloaded else {"result": "Error"}
+        else:
+            reply = self.sup.ask(self.port, "Reload")
         if reply and reply.get("result") == "Ok":
             log.info("engine for %s reloaded its configuration", self.device or self.path.name)
+            self.clipped = 0
             self.sent = None  # give it the volume again, to be sure
             self.push()
         else:
@@ -237,7 +288,13 @@ class Engine:
             if now >= self.next_try:
                 self._start(now)
             return
-        state = (self.sup.ask(self.port, "GetState") or {}).get("value")
+        ctrl = self._native()
+        poll = None
+        if ctrl is not None:
+            poll = ctrl.engine_poll_v1(self.slot, self.port, 1 if self.listen else 0)
+            state = monitor.ENGINE_STATES.get(poll.state)
+        else:
+            state = (self.sup.ask(self.port, "GetState") or {}).get("value")
         if state is None:
             self.misses += 1
             if self.misses >= HUNG_MISSES and now - self.answered > HUNG_S:
@@ -263,8 +320,64 @@ class Engine:
         if now - self.started > 60:
             self.retry = RETRY_MIN
         if self.listen:
-            self._hear(now)
+            if poll is not None:
+                if poll.has_peak and poll.peak_db > SIGNAL_DB:
+                    self.heard = now
+                self.signal = now - self.heard < QUIET_S
+                if not self.signal:
+                    self.detail = NO_SIGNAL
+            else:
+                self._hear(now)
+        if poll is not None:
+            if poll.has_clipped:
+                self.clipped = int(poll.clipped)
+        else:
+            clipped = (self.sup.ask(self.port, "GetClippedSamples") or {}).get("value")
+            if isinstance(clipped, (int, float)):
+                self.clipped = int(clipped)
         self.push()
+
+    def check_rate_health(self, now, samples, rate_ppm, target=engine.TARGET_LEVEL):
+        """Detect a wedged CamillaDSP rate controller (integrator windup / underrun limit
+        cycle) and restart only this engine so its resampler resets cleanly to 0 ppm."""
+        if (self.proc is None or self.status != "running"
+                or now - self.started < RATE_WARMUP_S
+                or now - self._last_rate_recovery < RATE_COOLDOWN_S):
+            self._rate_sat_since = self._rate_wrong_since = None
+            return False
+        if not (math.isfinite(rate_ppm) and math.isfinite(samples)):
+            self._rate_sat_since = self._rate_wrong_since = None
+            return False
+        saturated = abs(rate_ppm) >= RATE_SAT_PPM
+        # Wrong sign: commanding fast drain (-2000+ ppm) when buffer is ALREADY below target
+        # (the signature of CamillaDSP's underrun limit cycle), or fast fill when already above.
+        wrong_sign = (rate_ppm <= -RATE_SAT_PPM and samples < target) or (
+            rate_ppm >= RATE_SAT_PPM and samples > target
+        )
+        if saturated:
+            if self._rate_sat_since is None:
+                self._rate_sat_since = now
+        else:
+            self._rate_sat_since = None
+        if wrong_sign:
+            if self._rate_wrong_since is None:
+                self._rate_wrong_since = now
+        else:
+            self._rate_wrong_since = None
+
+        stuck_sat = self._rate_sat_since is not None and (now - self._rate_sat_since >= RATE_SAT_S)
+        stuck_wrong = self._rate_wrong_since is not None and (now - self._rate_wrong_since >= RATE_WRONG_SIGN_S)
+        if stuck_sat or stuck_wrong:
+            dur = now - (self._rate_wrong_since if stuck_wrong else self._rate_sat_since)
+            log.warning(
+                "engine for %s rate controller wedged (%.0f ppm, buffer %d samples for %.0f s): "
+                "restarting to recover sync",
+                self.device or self.path.name, rate_ppm, int(samples), dur,
+            )
+            self._last_rate_recovery = now
+            self.restart(now)
+            return True
+        return False
 
     def _hear(self, now):
         """Whether sound arrives at the input. An S/PDIF input is silent when the TV is off or
@@ -282,6 +395,11 @@ class Engine:
             want = (self.sup.volume, self.sup.mute)
         if self.proc is None or self.sent == want:
             return
+        ctrl = self._native()
+        if ctrl is not None:
+            if ctrl.engine_set_volume_mute_v1(self.slot, self.port, float(want[0]), 1 if want[1] else 0):
+                self.sent = want
+            return
         replies = [self.sup.ask(self.port, {"SetVolume": want[0]}), self.sup.ask(self.port, {"SetMute": want[1]})]
         if all(r and r.get("result") == "Ok" for r in replies):
             self.sent = want
@@ -294,14 +412,281 @@ def _paths(files):
     return [Path(files)] if isinstance(files, (str, os.PathLike)) else [Path(p) for p in files]
 
 
+class NativeProc:
+    """Process-identity token for one output slot of the in-process Rust playback engine."""
+
+    def __init__(self, pid, slot, generation, read_status):
+        self.pid = int(pid)
+        self.native_slot = int(slot)
+        self.generation = int(generation)
+        self.read_status = read_status
+        self.alive = True
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def __eq__(self, other):
+        return (isinstance(other, NativeProc) and self.pid == other.pid
+                and self.native_slot == other.native_slot and self.generation == other.generation)
+
+    def __hash__(self):
+        return hash((self.pid, self.native_slot, self.generation))
+
+
+class NativeEngineHost:
+    """Owns the single in-process multi-DAC Rust WASAPI engine (`roomfix_monitor.dll`)."""
+
+    def __init__(self, sup, api=None):
+        self.sup = sup
+        if api is None:
+            self.api = (monitor.dsp_start, monitor.dsp_swap_pipeline, monitor.dsp_set_volume_mute,
+                        monitor.dsp_status, monitor.dsp_stop)
+            self.inject_fn = monitor.dsp_inject
+            self.inject_clear_fn = monitor.dsp_inject_clear
+        else:
+            self.api = api
+            self.inject_fn = api[5] if len(api) > 5 else None
+            self.inject_clear_fn = api[6] if len(api) > 6 else None
+        self.clocks = clock_memory.ClockMemory(config.data_dir() / "clock-estimates.json", _write_atomic)
+        self.active_group = None
+        self.generation = 0
+        self.sent = None
+        self._last_start_err = ""
+
+    def _build_spec(self, engines, volume, mute):
+        confs = []
+        for eng in engines:
+            missing = eng._missing()
+            if missing:
+                return None, f"{missing} is not connected"
+            confs.append((eng, eng._conf()))
+        if not confs:
+            return None, "No output configurations available."
+        dev0 = confs[0][1].get("devices") or {}
+        cap = dev0.get("capture") or {}
+        outputs = []
+        for eng, conf in confs:
+            pb = (conf.get("devices") or {}).get("playback") or {}
+            outputs.append({
+                "device": pb.get("device") or eng.device or "",
+                "channels": int(pb.get("channels", 2)),
+                "exclusive": bool(pb.get("exclusive", True)),
+                "config": conf,
+            })
+        return {
+            "samplerate": int(dev0.get("samplerate", 48000)),
+            "target_level": float(dev0.get("target_level") or engine.TARGET_LEVEL),
+            "volume_db": float(volume),
+            "mute": bool(mute),
+            "capture": {
+                "device": cap.get("device") or "",
+                "channels": int(cap.get("channels", 2)),
+                "loopback": bool(cap.get("loopback", False)),
+            },
+            "outputs": outputs,
+        }, ""
+
+    def start_or_reload(self, group_name, engines):
+        with self.sup.lock:
+            volume, mute = self.sup.volume, self.sup.mute
+        spec, err = self._build_spec(engines, volume, mute)
+        if spec is None:
+            self._last_start_err = err
+            for eng in engines:
+                eng.status, eng.detail = "waiting", err
+                if eng.proc:
+                    eng.proc.alive = False
+                eng.proc = None
+            return False
+        self.clocks.prepare(group_name, spec)
+        rc = self.api[0](spec)
+        if rc < 0:
+            self._last_start_err = f"Native Rust engine failed to start (code {rc})"
+            log.warning(self._last_start_err)
+            for eng in engines:
+                eng.status, eng.detail = "waiting", self._last_start_err
+                if eng.proc:
+                    eng.proc.alive = False
+                eng.proc = None
+            return False
+        self.active_group = group_name
+        self.sent = (volume, mute)
+        self._last_start_err = ""
+        log.info("native Rust engine %s for %s (%d output(s))",
+                 "reloaded in-place" if rc == 1 else "started", group_name, len(engines))
+        return True
+
+    def stop(self):
+        self.api[4]()
+        self.active_group = None
+        self.sent = None
+        for eng in self.sup._all():
+            if isinstance(eng, NativeEngine):
+                if eng.proc:
+                    eng.proc.alive = False
+                eng.proc = None
+                eng.status, eng.detail, eng.signal = "stopped", "", None
+
+    def push(self):
+        if self.active_group is None:
+            return
+        with self.sup.lock:
+            want = (self.sup.volume, self.sup.mute)
+        if self.sent == want:
+            return
+        if self.api[2](want[0], want[1]):
+            self.sent = want
+
+    def sync_status(self, group_name, engines, now):
+        if self.active_group != group_name:
+            return
+        st = self.api[3]()
+        if not st or not st.get("running"):
+            for eng in engines:
+                if eng.proc:
+                    eng.proc.alive = False
+                eng.proc = None
+                eng.status = "waiting"
+                eng.detail = self._last_start_err or "Native Rust engine stopped"
+            self.active_group = None
+            return
+        self.clocks.observe(st, now, self.sup._verifying())
+        gen = int(st.get("generation", 1))
+        pid = int(st.get("pid", os.getpid()))
+        self.generation = gen
+        cap = st.get("capture") or {}
+        cap_peak = float(cap.get("peak_db", -1000.0))
+        by_slot = {int(o.get("slot", -1)): o for o in (st.get("outputs") or [])}
+        for eng in engines:
+            o = by_slot.get(eng.slot)
+            if not o:
+                continue
+            prev_status = eng.status
+            eng.device = o.get("device") or eng.device
+            eng.status = o.get("status") or "waiting"
+            if cap.get("status") in ("waiting", "starting"):
+                eng.status = cap["status"]
+            eng.detail = o.get("detail") or (cap.get("detail") if cap.get("status") == "waiting" else "")
+            eng.format = o.get("format") or ""
+            eng.saved_ppm = self.clocks.saved(eng.slot, eng.format)
+            eng.clipped = int(o.get("clipped") or 0)
+            if eng.status == "running" and prev_status != "running":
+                log.info("native Rust output running: %s (%s)", eng.device, eng.format or "unknown format")
+            elif eng.status == "waiting" and eng.detail and prev_status != "waiting":
+                log.warning("native Rust output waiting: %s (%s)", eng.device, eng.detail)
+            if eng.status == "running":
+                if eng.proc is None or eng.proc.generation != gen or not eng.proc.alive:
+                    eng.proc = NativeProc(pid, eng.slot, gen, self.api[3])
+                if eng.listen:
+                    if cap_peak > SIGNAL_DB:
+                        eng.heard = now
+                    eng.signal = now - eng.heard < QUIET_S
+                    if not eng.signal:
+                        eng.detail = NO_SIGNAL
+            else:
+                if eng.proc:
+                    eng.proc.alive = False
+                eng.proc = None
+                eng.signal = None
+
+
+class NativeEngine:
+    """Slot adapter representing one output DAC inside the unified Rust playback engine."""
+
+    def __init__(self, sup, host, group_name, path, listen=False, slot=0):
+        self.sup, self.host, self.group_name = sup, host, group_name
+        self.path, self.port, self.listen, self.slot = Path(path), 0, listen, int(slot)
+        self.proc = None
+        self.status, self.detail, self.signal, self.clipped, self.format = "stopped", "", None, 0, ""
+        self.heard = 0.0
+        self.started = 0.0
+        try:
+            self.device = Engine._playback(self._conf()).get("device") or ""
+        except Exception:
+            self.device = ""
+
+    def _conf(self):
+        return yaml.safe_load(self.path.read_text(encoding="utf-8"))
+
+    def _missing(self):
+        """Resolve renamed capture/playback devices in YAML just like Engine._missing()."""
+        conf = self._conf()
+        devices = conf.get("devices") or {}
+        renamed, missing = False, None
+        for role, names in (("playback", self.sup.outputs), ("capture", self.sup.inputs)):
+            sec = devices.get(role) or {}
+            name = sec.get("device")
+            if not name:
+                continue
+            avail = self.sup.outputs() if role == "capture" and sec.get("loopback") else names()
+            if avail is None:
+                continue
+            found = find_device(name, avail)
+            if found is None:
+                missing = missing or name
+            elif found != name:
+                log.info("%s device is now called %s (was %s)", role, found, name)
+                sec["device"] = found
+                renamed = True
+        if renamed:
+            self.device = Engine._playback(conf).get("device") or ""
+            config.write_text(self.path, yaml.safe_dump(conf, sort_keys=False))
+        return missing
+
+    def check(self, now):
+        group = self.sup.groups.get(self.group_name) or []
+        if self.slot == 0:
+            if self.host.active_group != self.group_name:
+                self.heard = now
+                self.started = now
+                self.host.start_or_reload(self.group_name, group)
+            self.host.sync_status(self.group_name, group, now)
+            self.host.push()
+
+    def reload(self, now):
+        if self.slot == 0 and self.group_name == self.sup.source and self.sup.enabled:
+            group = self.sup.groups.get(self.group_name) or []
+            self.host.start_or_reload(self.group_name, group)
+            self.host.sync_status(self.group_name, group, now)
+
+    def restart(self, now):
+        if self.host.active_group == self.group_name:
+            self.host.stop()
+
+    def stop(self):
+        if self.host.active_group == self.group_name:
+            self.host.stop()
+        else:
+            if self.proc:
+                self.proc.alive = False
+            self.proc = None
+            self.status, self.detail, self.signal = "stopped", "", None
+
+    def push(self):
+        if self.slot == 0:
+            self.host.push()
+
+    def check_rate_health(self, now, samples, rate_ppm, target=engine.TARGET_LEVEL):
+        # Native Rust bounds its fallback integrator internally. Skip CamillaDSP rate checks.
+        return False
+
+
 class Supervisor:
     def __init__(self, files, spawn=_spawn, ask=None, outputs=_outputs, clock=time.monotonic, tv_app=None,
-                 inputs=_inputs):
+                 inputs=_inputs, engine_backend=None, native_api=None):
         """files: one configuration per output device of the PC source; tv_app: those of the
         TV App source, if it is set up (a list, or one path)."""
         self.files = list(files)
         self.tv_app = _paths(tv_app)
         self.spawn, self.ask, self.outputs, self.inputs, self.clock = spawn, ask or engine._request, outputs, inputs, clock
+        self._explicit_backend = engine_backend
+        if engine_backend is not None:
+            self.engine_backend = engine_backend
+        elif spawn is _spawn and config.load().get("backend") == "rust" and monitor.native_dsp() is not None:
+            self.engine_backend = "rust"
+        else:
+            self.engine_backend = "camilladsp"
+        self._native_host = NativeEngineHost(self, api=native_api)
         self.lock = threading.Lock()  # volume and mute
         self.quit = threading.Event()
         try:
@@ -322,14 +707,212 @@ class Supervisor:
         self._push_event = threading.Event()
         self._save_dirty = False
         self._push_thread = None
+        self.timing = None
+        self.sync_recent = None
+        self._verification = None
+
+    def _verifying(self):
+        return self._verification is not None and self.clock() < self._verification["until"]
+
+    def _running_pc_outputs(self):
+        if not self.enabled or self.source != "pc" or not self.engines:
+            return None
+        outputs = tuple((e.proc, e.port, e.device) for e in self.engines)
+        if any(e.status != "running" for e in self.engines) or any(proc is None for proc, _, _ in outputs):
+            return None
+        return outputs
+
+    def verification(self, body):
+        """Short local reservation for live verification or continuous-engine calibration.
+        No volume increases, preset switches, or persistent flags."""
+        with self.engine_lock, self.lock:
+            action = body.get("action")
+            active = self._verification
+            if action == "begin":
+                if self._verifying() or (active and active.get("mode") == "calibrate"):
+                    raise ValueError("A live measurement or verification is already running.")
+                mode = body.get("mode") or "verify"
+                if mode not in ("verify", "calibrate"):
+                    raise ValueError("Invalid reservation mode.")
+                if mode == "verify":
+                    outputs = monitor.pair(self)
+                    if not outputs or self.source != "pc" or self.mute or self._restart:
+                        raise ValueError("Select PC, unmute and wait for both engines before verifying.")
+                    cid = corrections.active()
+                    if not cid or cid != body.get("correction"):
+                        raise ValueError("The active correction changed. Refresh and retry.")
+                else:
+                    outputs = self._running_pc_outputs()
+                    if not outputs or self.mute or self._restart:
+                        raise ValueError("Select PC, unmute and wait for the playback engines before calibrating.")
+                    want_devs = body.get("devices")
+                    if want_devs is not None and [d for _, _, d in outputs] != list(want_devs):
+                        raise ValueError("Running playback devices differ from Setup.")
+                    cid = None
+                active = {"token": secrets.token_hex(16), "mode": mode, "pair": outputs,
+                          "volume": self.volume, "correction": cid, "until": self.clock() + 10,
+                          "interrupted": False}
+                self._verification = active
+                log.info("%s on running engines %s",
+                         "calibrating" if mode == "calibrate" else "verifying",
+                         [p.pid for p, _, _ in outputs])
+            elif not active or body.get("token") != active["token"]:
+                raise ValueError("The verification reservation ended.")
+            if action == "recover" and active["mode"] == "calibrate":
+                if self.engine_backend == "rust" and self._native_host.inject_clear_fn:
+                    self._native_host.inject_clear_fn()
+                active["interrupted"] = True
+                self._restart = True
+                return {"recovering": True}
+            if action == "end":
+                if self.engine_backend == "rust" and self._native_host.inject_clear_fn:
+                    self._native_host.inject_clear_fn()
+                if active["mode"] == "calibrate" and active["interrupted"]:
+                    self._restart = True
+                self._verification = None
+                return {"ended": True}
+            if action not in ("begin", "check", "unmute_routes"):
+                raise ValueError("Invalid verification operation.")
+            outputs = active["pair"]
+            mode = active.get("mode", "verify")
+            current = monitor.pair(self) if mode == "verify" else self._running_pc_outputs()
+            corr_changed = mode == "verify" and active["correction"] != corrections.active()
+            if (not self._verifying() or active["interrupted"] or self.quit.is_set()
+                    or self.mute or self.volume != active["volume"] or self.source != "pc"
+                    or outputs != current or any(p.poll() is not None for p, _, _ in outputs)
+                    or corr_changed):
+                raise ValueError("Playback changed during measurement. Retry with the engines running.")
+            if action == "unmute_routes":
+                if mode != "calibrate" or self.engine_backend != "camilladsp":
+                    raise ValueError("Invalid calibration unmute.")
+                for _, port, _ in outputs:
+                    reply = self.ask(port, {"SetMute": False})
+                    if not reply or reply.get("result") != "Ok":
+                        raise ValueError("Failed to unmute a calibration route.")
+            active["until"] = self.clock() + 10
+            timing = self.timing
+            baseline = (timing[1].get("sync") if timing and timing[0] == outputs
+                        and 0 <= time.time() - timing[1]["timestamp"] < 6 else None)
+            return {"token": active["token"], "volume": self.volume,
+                    "engine_backend": self.engine_backend,
+                    "recent": (self.sync_recent[1] if self.sync_recent and self.sync_recent[0] == outputs else ()),
+                    "baseline": baseline,
+                    "outputs": [{"device": device, "port": port, "pid": proc.pid,
+                                 "slot": getattr(proc, "native_slot", idx)}
+                                for idx, (proc, port, device) in enumerate(outputs)]}
+
+    def native_route(self, body):
+        """Local-only in-memory pipeline swap & status API for continuous calibration on the
+        in-process Rust playback engine. Requires an active `calibrate` reservation token."""
+        with self.engine_lock, self.lock:
+            if self.engine_backend != "rust":
+                raise ValueError("Native routing is only active when using the Rust playback engine.")
+            active = self._verification
+            if (not active or active.get("mode") != "calibrate"
+                    or body.get("token") != active.get("token") or not self._verifying()
+                    or active.get("interrupted")):
+                raise ValueError("Calibration reservation is not active.")
+            action = body.get("action")
+            st = self._native_host.api[3]()
+            if not st or not st.get("running"):
+                raise ValueError("Native Rust playback engine is not running.")
+            by_dev = {o["device"]: o for o in (st.get("outputs") or [])}
+            if action == "get":
+                return {
+                    "volume": float(st.get("volume_db", self.volume)),
+                    "mute": bool(st.get("mute", self.mute)),
+                    "outputs": [
+                        {
+                            "device": o["device"],
+                            "slot": o["slot"],
+                            "status": o["status"],
+                            "config": json.loads(o["config_json"]) if o.get("config_json") else None,
+                        }
+                        for o in (st.get("outputs") or [])
+                    ],
+                }
+            if action == "reading":
+                slots = [(p.native_slot, d) for p, _, d in active["pair"]]
+                if len(slots) != 2:
+                    raise ValueError("A timing reading requires two outputs.")
+                return {"reading": monitor.native_reading(st, slots)}
+            if action == "buffers":
+                return {"buffers": {o["device"]: float(o.get("samples", 0.0)) for o in (st.get("outputs") or [])}}
+            if action == "inject_clear":
+                if self._native_host.inject_clear_fn:
+                    self._native_host.inject_clear_fn()
+                return {"ok": True}
+            if action == "swap":
+                if self.mute or self.volume != active["volume"]:
+                    raise ValueError("Playback volume or mute changed during calibration.")
+                configs = body.get("configs") or {}
+                for dev, conf in configs.items():
+                    o = by_dev.get(dev)
+                    if not o:
+                        raise ValueError(f"Unknown native output device: {dev}")
+                    if not self._native_host.api[1](int(o["slot"]), conf):
+                        raise ValueError(f"Native Rust engine rejected route for {dev}.")
+                # Worker threads acknowledge after the fade-out and pointer exchange.
+                deadline = time.monotonic() + 0.6
+                while True:
+                    state = self._native_host.api[3]() or {}
+                    current = {o["device"]: o for o in state.get("outputs", [])}
+                    if any(current.get(d, {}).get("status") != "running" for d in configs):
+                        raise ValueError("An output stopped during calibration.")
+                    if not any(current[d].get("swap_pending") for d in configs):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Playback did not acknowledge the calibration route.")
+                    time.sleep(.005)
+                return {"ok": True}
+            raise ValueError(f"Invalid native route action: {action!r}")
+
+    def native_inject(self, token, raw_bytes, frames, channels, hold_ms=3000):
+        """Local-only direct float32 sweep injection into the running native Rust engine."""
+        with self.engine_lock, self.lock:
+            if self.engine_backend != "rust":
+                raise ValueError("Direct injection requires the native Rust playback engine.")
+            active = self._verification
+            if (not active or active.get("mode") != "calibrate"
+                    or token != active.get("token") or not self._verifying()
+                    or active.get("interrupted")):
+                raise ValueError("Calibration reservation is not active.")
+            if self.mute or self.volume != active["volume"]:
+                raise ValueError("Playback volume or mute changed during calibration.")
+            if not self._native_host.inject_fn:
+                raise ValueError("Direct injection is not supported by this native engine.")
+            frames_i, ch_i, hold_i = int(frames), int(channels), max(0, min(int(hold_ms), 5000))
+            if frames_i <= 0 or ch_i <= 0 or len(raw_bytes) != frames_i * ch_i * 4:
+                raise ValueError("Invalid injected audio buffer dimensions.")
+            if not self._native_host.inject_fn(raw_bytes, frames_i, ch_i, hold_i):
+                raise ValueError("Native Rust engine rejected direct sweep injection.")
+            return {"ok": True}
+
+    def _interrupt_verification(self):
+        if self._verifying():
+            self._verification["interrupted"] = True
+            if self.engine_backend == "rust" and self._native_host.inject_clear_fn:
+                try:
+                    self._native_host.inject_clear_fn()
+                except Exception:
+                    pass
 
     def _build(self, files, tv_app):
         self.files, self.tv_app = list(files), _paths(tv_app)
+        if self.engine_backend == "rust":
+            self.groups = {"pc": [NativeEngine(self, self._native_host, "pc", path, slot=i)
+                                  for i, path in enumerate(self.files)]}
+            if self.tv_app:
+                self.groups["tv_app"] = [NativeEngine(self, self._native_host, "tv_app", path,
+                                                      listen=i == 0, slot=i)
+                                         for i, path in enumerate(self.tv_app)]
+            return
         ports = _free_ports(len(self.files) + len(self.tv_app))
-        self.groups = {"pc": [Engine(self, path, port) for path, port in zip(self.files, ports)]}
+        self.groups = {"pc": [Engine(self, path, port, slot=i)
+                              for i, (path, port) in enumerate(zip(self.files, ports))]}
         if self.tv_app:  # (they all hear the same input: one says whether sound arrives)
-            self.groups["tv_app"] = [Engine(self, path, port, listen=i == 0) for i, (path, port)
-                                     in enumerate(zip(self.tv_app, ports[len(self.files):]))]
+            self.groups["tv_app"] = [Engine(self, path, port, listen=i == 0, slot=i)
+                                     for i, (path, port) in enumerate(zip(self.tv_app, ports[len(self.files):]))]
 
     @property
     def engines(self):
@@ -373,13 +956,52 @@ class Supervisor:
                     log.exception("engine stop failed")
         if not self.enabled or freed:  # give Windows a moment to release the devices
             return
+        # Failsafe: if a continuous-calibration client crashed or was interrupted without
+        # restoring its SetConfig routes, reload the saved on-disk configs automatically.
+        with self.lock:
+            cal = self._verification
+            stale_cal = (cal is not None and cal.get("mode") == "calibrate"
+                         and (now >= cal["until"] or cal["interrupted"]))
+            if stale_cal:
+                self._verification = None
+        if stale_cal and not restart:
+            log.warning("continuous calibration reservation ended unexpectedly: reloading saved configs")
+            if self.engine_backend == "rust" and self._native_host.inject_clear_fn:
+                try:
+                    self._native_host.inject_clear_fn()
+                except Exception:
+                    pass
+            for eng in self.groups.get("pc", []):
+                try:
+                    eng.reload(now)
+                    if isinstance(eng, Engine):
+                        eng.sent = None
+                        eng.push()
+                except Exception:
+                    self._restart = True
+                    log.exception("failsafe reload failed")
         for eng in self.groups[source]:
             try:
-                if restart:
+                # Slot zero owns the shared native host. Restarting slot one
+                # would tear down both streams just opened by slot zero.
+                if restart and (not isinstance(eng, NativeEngine) or eng.slot == 0):
                     eng.restart(now)
                 eng.check(now)
             except Exception:
                 log.exception("engine check failed")
+        # Watchdog: recover any single dual-output engine wedged in a saturated rate-controller loop
+        if not restart and not self._verifying():
+            timing = self.timing
+            engines = self.groups[source]
+            if (timing and timing[0] == monitor.pair(self)
+                    and len(engines) == len(timing[1].get("outputs") or ())
+                    and time.time() - timing[1].get("timestamp", 0) < 8):
+                for eng, out in zip(engines, timing[1]["outputs"]):
+                    try:
+                        if eng.check_rate_health(now, out["samples"], out["rate_ppm"]):
+                            eng.check(now)
+                    except Exception:
+                        log.exception("engine rate health check failed")
 
     def stop(self):
         self._push_event.set()
@@ -400,19 +1022,36 @@ class Supervisor:
         if not files:
             raise ValueError("no correction has been applied")
         with self.engine_lock:
+            if self._verifying():
+                raise ValueError("Finish verification before reloading the correction.")
             now = self.clock()
-            if list(map(Path, files)) == list(map(Path, self.files)) and _paths(tv_app) == self.tv_app:
+            want_backend = self.engine_backend
+            if self._explicit_backend is None and self.spawn is _spawn:
+                cfg_be = config.load().get("backend")
+                if cfg_be == "rust" and monitor.native_dsp() is not None:
+                    want_backend = "rust"
+                elif cfg_be == "camilladsp":
+                    want_backend = "camilladsp"
+            same_files = (list(map(Path, files)) == list(map(Path, self.files))
+                          and _paths(tv_app) == self.tv_app and want_backend == self.engine_backend)
+            if same_files:
                 for eng in self._all():
                     eng.reload(now)
             else:
-                log.info("the correction has other output devices: starting the engines anew")
+                log.info("rebuilding engines (backend=%s)", want_backend)
+                backend_changed = want_backend != self.engine_backend
                 for eng in self._all():
                     eng.stop()
+                if backend_changed and self.clock is time.monotonic:
+                    time.sleep(0.35)  # let Windows release exclusive WASAPI handles cleanly
+                self.engine_backend = want_backend
                 self._build(files, tv_app)
                 if self.source not in self.groups:
                     with self.lock:
                         self.source = "pc"
                         self._changed()
+                if backend_changed and self.enabled:
+                    self._check()
         return self.status()
 
     def use_correction(self, cid):
@@ -420,7 +1059,9 @@ class Supervisor:
         if not isinstance(cid, str):
             raise ValueError('send {"id": "<id of a saved correction>"}')
         with self.engine_lock:
-            meta = corrections.use(cid, backend="camilladsp")
+            if self._verifying():
+                raise ValueError("Finish verification before switching corrections.")
+            meta = corrections.use(cid, backend=self.engine_backend)
             log.info("using the saved correction %s", meta.get("name") or cid)
             self.switched = (cid, time.monotonic())  # the tray icon says which
             return self.reload()
@@ -469,6 +1110,8 @@ class Supervisor:
                                  "and apply the correction")
             raise ValueError(f"no source {name!r}: use one of {', '.join(map(repr, self.groups))}")
         with self.lock:
+            if self._verifying() and name != self.source:
+                raise ValueError("Finish verification before switching sources.")
             if name != self.source:
                 log.info("source: %s", SOURCES[name])
             self.source = name
@@ -479,6 +1122,7 @@ class Supervisor:
     def set_enabled(self, on=None):
         """Switch the correction off (engines stopped: no sound through it) or on again."""
         with self.lock:
+            self._interrupt_verification()
             self.enabled = (not self.enabled) if on is None else bool(on)
             log.info("switched %s", "on" if self.enabled else "off")
             self._changed()
@@ -494,7 +1138,12 @@ class Supervisor:
 
     def set_volume(self, value=None, delta=None, unmute=False, sync=True):
         with self.lock:
-            self.volume = self._clamp(self.volume + float(delta) if delta is not None else value)
+            level = self._clamp(self.volume + float(delta) if delta is not None else value)
+            if self._verifying() and (level > self.volume or (self.mute and (unmute or (delta or 0) > 0))):
+                return self.status()
+            if level != self.volume:
+                self._interrupt_verification()
+            self.volume = level
             if unmute or (delta is not None and float(delta) > 0):
                 self.mute = False  # turning it up unmutes, like a volume key
             if sync:
@@ -510,6 +1159,7 @@ class Supervisor:
 
     def set_mute(self, mute=None, sync=True):
         with self.lock:
+            self._interrupt_verification()
             self.mute = (not self.mute) if mute is None else bool(mute)
             if sync:
                 self._save_dirty = False
@@ -523,7 +1173,9 @@ class Supervisor:
         return self.status()
 
     def restart(self):
-        self._restart = True
+        with self.lock:
+            self._interrupt_verification()
+            self._restart = True
         return self.status()
 
     def notify(self):
@@ -538,11 +1190,18 @@ class Supervisor:
     def status(self):
         """engines: those of the chosen source. signal: False while no sound arrives at an
         input that should have it (TV App), else True or None (not known)."""
+        timing = self.timing
+        fresh = timing and timing[0] == monitor.pair(self) and time.time() - timing[1]["timestamp"] < 8
         return {"volume": self.volume, "mute": self.mute, "min_db": MIN_DB, "max_db": MAX_DB,
+                "engine_backend": self.engine_backend,
+                "timing": timing[1] if fresh else None,
                 "enabled": self.enabled, "keys": self.keys, "step_db": STEP_DB,
                 "source": self.source, "sources": {name: SOURCES[name] for name in self.groups},
                 "correction": corrections.active(),
-                "engines": [{"device": e.device, "status": e.status, "detail": e.detail, "signal": e.signal}
+                "engines": [{"device": e.device, "status": e.status, "detail": e.detail, "signal": e.signal,
+                             "clipped": e.clipped,
+                             **({"saved_ppm": e.saved_ppm} if getattr(e, "saved_ppm", None) is not None else {}),
+                             **({"format": e.format} if getattr(e, "format", "") else {})}
                             for e in self.engines]}
 
 
@@ -584,7 +1243,8 @@ FILES = {"/": ("index.html", "text/html; charset=utf-8"),
          "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json")}
 _LOCAL = r"(?:127\.0\.0\.1|localhost)"
 _TAILSCALE = r"(?:[a-z0-9-]+\.)+ts\.net\.?"  # the name `tailscale serve` passes on: pc.tailnet.ts.net
-MAX_BODY = 64 * 1024
+MAX_BODY = 256 * 1024
+MAX_INJECT_BODY = 16 * 1024 * 1024  # <= 16 MB raw float32 direct sweep injection (local calibrate only)
 
 
 def local_host(host):
@@ -615,6 +1275,9 @@ def _switch(value):
 
 @functools.lru_cache(maxsize=None)
 def _icon(size):
+    path = Path(__file__).with_name("icons") / f"icon-{size}.png"
+    if path.is_file():
+        return path.read_bytes()
     from . import logo
     return logo.png(size, full=True)  # the phone rounds the corners itself
 
@@ -634,7 +1297,7 @@ def _with_presets(status):
     with a name) and the one in use."""
     try:
         status["corrections"] = [{"id": e["id"], "name": e["name"], "active": e["active"]}
-                                 for e in corrections.presets() if e["backend"] == "camilladsp"]
+                                 for e in corrections.presets() if config.is_pipeline_backend(e["backend"])]
     except OSError:
         log.exception("saved corrections could not be listed")
         status["corrections"] = []
@@ -672,7 +1335,33 @@ def _handler(sup):
             # A web page cannot send JSON to another site without asking first (CORS), and
             # nothing here answers that question: other websites cannot touch the volume.
             host = self.headers.get("Host")
-            if not allowed_host(host) or not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            path = self.path.split("?")[0]
+            ctype = self.headers.get("Content-Type") or ""
+            if path == "/api/native_inject":
+                if not local_host(host) or not ctype.startswith("application/octet-stream"):
+                    return self._send(403, {"error": "Native injection is local octet-stream only."})
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length <= 0 or length > MAX_INJECT_BODY:
+                        return self._send(413, {"error": "injected buffer too large or empty"})
+                    raw = self.rfile.read(length)
+                    res = sup.native_inject(
+                        self.headers.get("X-RoomFix-Token") or "",
+                        raw,
+                        int(self.headers.get("X-RoomFix-Frames") or 0),
+                        int(self.headers.get("X-RoomFix-Channels") or 0),
+                        int(self.headers.get("X-RoomFix-Hold-Ms") or 3000),
+                    )
+                    return self._send(200, res)
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"error": str(exc)})
+            if not allowed_host(host) or not ctype.startswith("application/json"):
+                try:
+                    n = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+                    if n > 0:
+                        self.rfile.read(n)
+                except (OSError, ValueError):
+                    pass
                 return self._send(403, {"error": "forbidden: send application/json"})
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -683,8 +1372,21 @@ def _handler(sup):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("send a JSON object")
-                path = self.path.split("?")[0]
-                if path == "/api/volume":
+                if path == "/api/verification":
+                    if not local_host(host):
+                        return self._send(403, {"error": "Verification is local only."})
+                    try:
+                        result = sup.verification(body)
+                    except ValueError as exc:
+                        result = {"error": str(exc)}
+                elif path == "/api/native_route":
+                    if not local_host(host):
+                        return self._send(403, {"error": "Native routing is local only."})
+                    try:
+                        result = sup.native_route(body)
+                    except ValueError as exc:
+                        result = {"error": str(exc)}
+                elif path == "/api/volume":
                     unmute = body.get("unmute") is True
                     if "delta" in body:
                         result = sup.set_volume(delta=_number(body["delta"]), unmute=unmute)
@@ -756,6 +1458,8 @@ def run(sup, port=PORT):
     _write_atomic(_info_file(), json.dumps(me))
     log.info("looking after %d engine(s), source %s, API at http://127.0.0.1:%d", len(sup._all()),
              SOURCES[sup.source], me["port"])
+    sampler = threading.Thread(target=monitor.run, args=(sup,), daemon=True)
+    sampler.start()
     try:
         # engine.json names the supervisor in charge. If it is removed or replaced, this one
         # has been dismissed, even if the request to quit never arrived.
@@ -764,6 +1468,8 @@ def run(sup, port=PORT):
             if sup.quit.wait(1.0):
                 break
     finally:
+        sup.quit.set()
+        sampler.join(timeout=2)
         sup.stop()
         if _info() == me:
             _forget()
@@ -834,6 +1540,25 @@ def request(path, body=None, timeout=1.5):
             if not isinstance(reason, (ConnectionResetError, ConnectionAbortedError)):
                 return None
     return None
+
+
+def request_raw(path, data, headers, timeout=5):
+    """Send raw binary payload to a local-only supervisor endpoint and return parsed JSON."""
+    port = _info().get("port")
+    if not port:
+        return None
+    req_headers = {"Content-Type": "application/octet-stream", **(headers or {})}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as reply:
+            return json.loads(reply.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            return json.loads(exc.read())
+        except Exception:
+            return {"error": f"HTTP {exc.code}"}
+    except (OSError, ValueError):
+        return None
 
 
 def command(page=False):
