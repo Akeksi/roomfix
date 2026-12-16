@@ -7,7 +7,8 @@ room acoustics or speaker internal DSP group delay as clock drift:
 - Broadband and passband signal-to-noise ratio.
 - Audio dropouts and silent stream discontinuities (e.g. a dropped 10 ms WASAPI
   packet mid-sweep that PortAudio does not report as an xrun).
-- Timing-reference confidence and competing early/late reflections.
+- Timing-reference confidence and competing early/late arrivals: genuine local maxima of
+  the unmasked matched-filter envelope, never the edge of an excluded region.
 - Frequency-dependent timing discrepancies across bands, distinguishing:
   * recording anchor shifts (all bands shift uniformly),
   * subwoofer-vs-speaker timing shifts (sub band shifts while mid/treble align),
@@ -15,6 +16,8 @@ room acoustics or speaker internal DSP group delay as clock drift:
 - Multi-position outlier / unreliable-position detection so bad positions are
   excluded from optimization when healthy positions exist.
 """
+import re
+
 import numpy as np
 from scipy import signal
 
@@ -39,86 +42,291 @@ def _bandpass(x, lo, hi, fs, order=4):
     return signal.sosfiltfilt(sos, np.asarray(x, dtype=float))
 
 
+# ---- Timing-reference competing-arrival analysis --------------------------------------
+# Every limit is a time or an amplitude ratio, so results do not depend on the sample rate.
+REF_SEARCH_S = 0.020          # competing arrivals are looked for within +-20 ms of the selected one
+REF_PRIMARY_S = 0.0012        # half-width of the primary region around the selected arrival
+REF_MIN_SNR_DB = 18.0
+# A second arrival is distinct when the envelope between it and the selected arrival falls below
+# 85 % of the lower of the two: the same test the earlier-direct-arrival selection uses.
+REF_DISTINCT_VALLEY = 0.85
+REF_SIDELOBE_MARGIN = 2.0     # must exceed twice the chirp's own autocorrelation sidelobe at that lag
+REF_MIN_WIDTH_FRACTION = 0.5  # width at half prominence vs. the chirp autocorrelation main lobe
+REF_REPORT_RATIO = 0.50       # weaker distinct arrivals are not listed
+REF_NEAR_EQUAL_RATIO = 0.85   # a resolved arrival this strong can swap places with the selected one
+REF_EARLY_NOTE_RATIO = 0.50   # early_peak_ms
+REF_EARLY_WARN_RATIO = 0.70   # competing earlier arrival outside the primary region
+REF_LATE_NOTE_RATIO = 0.70    # late_reflection_ms
+REF_LATE_WARN_RATIO = 0.85    # strong competing later arrival outside the primary region
+REF_MAX_LISTED = 4
+
+
+def reference_autocorrelation(probe, fs):
+    """Matched-filter envelope of one isolated reference chirp.
+
+    Returns the main-lobe width at half height (`fwhm`, samples) and `bound[d]`, the highest
+    level (relative to the main peak) the chirp's own correlation envelope reaches at a lag of
+    `d` samples or more. A real second arrival must stand clearly above that bound; anything
+    below it may be the selected arrival's own sidelobe structure.
+    """
+    p = np.asarray(probe, dtype=float)
+    return lobe_resolution(np.abs(signal.hilbert(signal.fftconvolve(p, p[::-1], mode="full"))), fs)
+
+
+def lobe_resolution(env, fs):
+    """Main-lobe width and sidelobe bound (as reference_autocorrelation returns them) of the
+    envelope a single isolated arrival has: `env` peaks once, anywhere in the array."""
+    env = np.asarray(env, dtype=float)
+    c = int(np.argmax(env))
+    env = env / max(float(env[c]), 1e-30)
+    m = min(c, len(env) - 1 - c)
+    side = np.maximum(env[c:c + m + 1], env[c - m:c + 1][::-1])
+    bound = np.maximum.accumulate(side[::-1])[::-1]
+    fwhm = float(signal.peak_widths(env, [c], rel_height=0.5)[0][0])
+    return {"fwhm": max(fwhm, 1.0), "bound": bound, "fs": float(fs)}
+
+
+def _reference_peaks(env, k, fs, ac, excl, span):
+    """Every local maximum of the unmasked envelope within +-span of the selected arrival `k`,
+    with independently measured height, prominence, valley depth and width.
+
+    Nothing is zeroed or cut before the maxima are found, so the edge of the primary region
+    can never become a peak: a sample on the falling flank of a lobe is not a local maximum.
+    """
+    lo, hi = max(0, k - span), min(len(env), k + span + 1)
+    a, b = max(0, lo - 1), min(len(env), hi + 1)
+    peaks = signal.find_peaks(env[a:b])[0] + a
+    peaks = peaks[(peaks >= lo) & (peaks < hi)]
+    if not len(peaks):
+        return []
+    prom = signal.peak_prominences(env, peaks, wlen=2 * span + 1)
+    widths = signal.peak_widths(env, peaks, rel_height=0.5, prominence_data=prom)[0]
+    ref = float(env[k])
+    res = int(np.ceil(ac["fwhm"]))
+    half = 0.5 * ac["fwhm"]
+    out = []
+    for p, pr, w in zip(peaks, prom[0], widths):
+        p = int(p)
+        d = p - k
+        if abs(d) < res:  # inside the main lobe: not resolvable from the selected arrival
+            continue
+        h = float(env[p])
+        i0, i1 = min(p, k), max(p, k)
+        valley = float(np.min(env[i0:i1 + 1]))
+        sidelobe = float(ac["bound"][abs(d)]) if abs(d) < len(ac["bound"]) else 0.0
+        distinct = valley < REF_DISTINCT_VALLEY * min(h, ref)
+        prominent = float(pr) >= (1.0 - REF_DISTINCT_VALLEY) * h
+        wide = float(w) >= REF_MIN_WIDTH_FRACTION * ac["fwhm"]
+        above_sidelobes = h > REF_SIDELOBE_MARGIN * sidelobe * ref
+        out.append({
+            "sample": p,
+            "delay_samples": int(d),
+            "delay_ms": round(d * 1000.0 / fs, 3),
+            "ratio": round(h / max(ref, 1e-30), 3),
+            "prominence": round(float(pr) / max(ref, 1e-30), 3),
+            "valley_ratio": round(valley / max(h, 1e-30), 3),
+            "width_ms": round(float(w) * 1000.0 / fs, 3),
+            "inside_primary": bool(abs(d) <= excl),
+            "near_boundary": bool(abs(abs(d) - excl) <= half),
+            "genuine": bool(distinct and prominent and wide and above_sidelobes),
+        })
+    return out
+
+
+def _masked_maximum(env, k, fs, excl, span, peak_samples):
+    """Where the former detector looked: the largest sample outside a zeroed +-excl window.
+    Kept only to explain older warnings; it is not used for classification."""
+    lo, hi = max(0, k - span), min(len(env), k + span + 1)
+    region = env[lo:hi].copy()
+    region[max(0, k - excl - lo):min(len(region), k + excl + 1 - lo)] = 0.0
+    if not len(region) or float(np.max(region)) <= 0.0:
+        return None
+    j = lo + int(np.argmax(region))
+    return {
+        "delay_samples": int(j - k),
+        "delay_ms": round((j - k) * 1000.0 / fs, 3),
+        "ratio": round(float(env[j]) / max(float(env[k]), 1e-30), 3),
+        "local_max": bool(j in peak_samples),
+    }
+
+
+def _empty_reference(warning):
+    return {"arrival": 0.0, "snr_db": 0.0, "confident": False, "secondary_ratio": 1.0,
+            "early_peak_ms": None, "late_reflection_ms": None, "selected_direct": False,
+            "warning": warning, "classification": "invalid", "ambiguous": False, "reason": warning,
+            "primary_sample": None, "secondary_sample": None, "secondary_delay_ms": None,
+            "nearby_arrival_ms": None, "nearby_ratio": None, "competing_delay_ms": None,
+            "competing_ratio": None, "exclusion_ms": None,
+            "autocorr_width_ms": None, "candidates": [], "masked_max": None}
+
+
 def analyze_timing_reference(rec_head, probe, fs):
     """Evaluate matched-filter arrival and confidence of a timing chirp.
 
-    Prefers the earliest distinct direct arrival (within 20 ms before the global
-    envelope maximum) when it exceeds both 35% of the strongest reflection peak and
-    20 dB above the noise floor, preventing late room reflections from shifting the
-    impulse timeline or masquerading as direct sound.
+    Prefers the earliest distinct direct arrival (outside the +-1.2 ms primary region and
+    within 20 ms before the global envelope maximum) when it exceeds both 35% of the
+    strongest reflection peak and 20 dB above the noise floor, preventing late room
+    reflections from shifting the impulse timeline or masquerading as direct sound.
+
+    Competing arrivals are genuine local maxima of the unmasked correlation envelope that are
+    resolved from the selected arrival (separated by at least the chirp's autocorrelation
+    width, with a valley below 85 % of the lower peak, measurable prominence, a lobe at least
+    half as wide as the chirp's own and a level well above the chirp's own sidelobes).
+
+    - Outside the +-1.2 ms primary region the earlier limits apply: an earlier arrival of
+      70 % or more makes the reference not confident, a later one of 85 % or more is reported.
+    - Inside it, a resolved arrival of 85 % or more is near-equal: the selection can lock
+      onto either one, so the reference is ambiguous by their separation. A weaker one is a
+      nearby reflection that cannot take over the selection; it is listed without a warning.
+
+    The selected arrival itself is never changed by this analysis.
     """
     rec_head = np.asarray(rec_head, dtype=float)
     probe = np.asarray(probe, dtype=float)
     if len(rec_head) < len(probe) + 4:
-        return {"arrival": 0.0, "snr_db": 0.0, "confident": False, "secondary_ratio": 1.0,
-                "early_peak_ms": None, "late_reflection_ms": None, "selected_direct": False,
-                "warning": "Timing reference recording too short."}
+        return _empty_reference("Timing reference recording too short.")
     env = np.abs(signal.hilbert(signal.fftconvolve(rec_head, probe[::-1], mode="valid")))
     k_max = int(np.argmax(env))
     peak_max = float(env[k_max])
     med = float(np.median(env)) + 1e-12
     peak_snr_db = float(dsp.db(peak_max / med))
 
-    span = int(round(0.020 * fs))
-    excl = max(1, int(round(0.0012 * fs)))
+    span = int(round(REF_SEARCH_S * fs))
+    excl = max(1, int(round(REF_PRIMARY_S * fs)))
 
-    # Search before the global maximum for a genuine earlier direct wavefront
+    # Search before the global maximum for a genuine earlier direct wavefront: a local maximum
+    # more than `excl` samples (outside the primary region, as the competing-arrival analysis
+    # below counts it) and at most `span` samples earlier. find_peaks never reports the first or
+    # last sample of what it is given, so the slice keeps one neighbour beyond each end of that
+    # range; without it an arrival exactly excl + 1 samples earlier could never be selected.
     k = k_max
     switched_to_direct = False
     lo_pre = max(0, k_max - span)
     if peak_snr_db >= 18.0 and k_max > excl + lo_pre:
-        pre = env[lo_pre:k_max - excl]
-        if len(pre):
-            cands = signal.find_peaks(pre, height=max(0.35 * peak_max, 10.0 * med), distance=excl)[0]
-            for c in cands:
-                cand = lo_pre + int(c)
-                if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
-                    k = cand
-                    switched_to_direct = True
-                    break
+        a = max(0, lo_pre - 1)
+        cands = signal.find_peaks(env[a:k_max - excl + 1], height=max(0.35 * peak_max, 10.0 * med),
+                                  distance=excl)[0] + a
+        for cand in cands[(cands >= lo_pre) & (cands < k_max - excl)]:
+            cand = int(cand)
+            if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
+                k = cand
+                switched_to_direct = True
+                break
 
     selected_peak = float(env[k])
     snr_db = float(dsp.db(selected_peak / med))
     arrival = float(k + dsp._parabola(env, k))
 
-    # Evaluate strongest competing peak within +-20 ms of the chosen direct arrival
-    lo = max(0, k - span)
-    hi = min(len(env), k + span + 1)
-    region = env[lo:hi].copy()
-    c_lo = max(0, (k - excl) - lo)
-    c_hi = min(len(region), (k + excl + 1) - lo)
-    region[c_lo:c_hi] = 0.0
-    if len(region):
-        comp_rel = int(np.argmax(region))
-        comp_val = float(region[comp_rel])
-        comp_idx = lo + comp_rel
-        secondary_ratio = float(comp_val / max(selected_peak, 1e-12))
-    else:
-        comp_idx = k
-        secondary_ratio = 0.0
+    # Competing arrivals: genuine local maxima of the unmasked envelope within +-20 ms
+    ac = reference_autocorrelation(probe, fs)
+    peaks = _reference_peaks(env, k, fs, ac, excl, span)
+    if switched_to_direct:
+        # The selection has already established the stronger later arrival as distinct.
+        for c in peaks:
+            if c["sample"] == k_max:
+                c["genuine"] = True
+        if not any(c["sample"] == k_max for c in peaks):
+            peaks.append({
+                "sample": k_max, "delay_samples": int(k_max - k),
+                "delay_ms": round((k_max - k) * 1000.0 / fs, 3),
+                "ratio": round(peak_max / max(selected_peak, 1e-30), 3), "prominence": None,
+                "valley_ratio": None, "width_ms": None, "inside_primary": False,
+                "near_boundary": False, "genuine": True,
+            })
+    genuine = sorted((c for c in peaks if c["genuine"]), key=lambda c: -c["ratio"])
+    masked = _masked_maximum(env, k, fs, excl, span, {c["sample"] for c in peaks})
 
-    early_peak_ms = round((k - comp_idx) * 1000.0 / fs, 2) if comp_idx < k and secondary_ratio >= 0.50 else None
-    late_reflection_ms = round((comp_idx - k) * 1000.0 / fs, 2) if comp_idx > k and secondary_ratio >= 0.70 else None
+    def strongest(pred):
+        return next((c for c in genuine if pred(c)), None)
+
+    early_out = strongest(lambda c: c["delay_samples"] < 0 and not c["inside_primary"])
+    late_out = strongest(lambda c: c["delay_samples"] > 0 and not c["inside_primary"])
+    nearby = strongest(lambda c: c["inside_primary"])
+    secondary = genuine[0] if genuine else None
+    secondary_ratio = float(secondary["ratio"]) if secondary else 0.0
+
+    early_peak_ms = (round(-early_out["delay_ms"], 2)
+                     if early_out and early_out["ratio"] >= REF_EARLY_NOTE_RATIO else None)
+    late_reflection_ms = (round(late_out["delay_ms"], 2)
+                          if late_out and late_out["ratio"] >= REF_LATE_NOTE_RATIO else None)
+    near_equal = nearby is not None and nearby["ratio"] >= REF_NEAR_EQUAL_RATIO
+
+    def near_equal_text(c):
+        gap = abs(c["delay_ms"])
+        other, chosen = ("earlier", "later") if c["delay_samples"] < 0 else ("later", "earlier")
+        return (f"Timing reference has two nearly equal arrivals {gap:.2f} ms apart (selected the {chosen} one; "
+                f"the {other} one reached {c['ratio'] * 100:.0f}%); it can lock onto either, "
+                f"which moves the reference by {gap:.2f} ms.")
 
     warning = None
-    confident = snr_db >= 18.0
-    if snr_db < 18.0:
+    reason = None
+    classification = "clean"
+    confident = snr_db >= REF_MIN_SNR_DB
+    excl_ms = excl * 1000.0 / fs
+    if snr_db < REF_MIN_SNR_DB:
+        classification = "low_snr"
         warning = f"Low timing-reference SNR ({snr_db:.1f} dB)."
+        reason = warning
     elif switched_to_direct:
+        classification = "direct_selected"
         lag_ms = (k_max - k) * 1000.0 / fs
         marginal = (selected_peak < 0.45 * peak_max) or (snr_db < 25.0)
         confident = not marginal
         if secondary_ratio >= 0.90 or marginal:
             warning = (f"Timing reference locked onto earlier direct arrival "
                        f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
-    elif early_peak_ms is not None and secondary_ratio >= 0.70:
-        confident = False
-        warning = (f"Timing reference has a competing earlier arrival ({early_peak_ms:.1f} ms earlier, "
-                   f"{secondary_ratio * 100:.0f}% of peak); speaker delay may be sensitive to reflections.")
-    elif secondary_ratio >= 0.85:
-        lag = f"{late_reflection_ms:.1f} ms later, " if late_reflection_ms is not None else ""
-        warning = (f"Timing reference has a strong competing reflection ({lag}{secondary_ratio * 100:.0f}% of peak).")
+        reason = (f"selected a distinct earlier arrival {lag_ms:.2f} ms before the strongest one "
+                  f"({selected_peak / max(peak_max, 1e-30) * 100:.0f}% of it)")
+        if not warning and near_equal:
+            confident = False
+            warning = near_equal_text(nearby)
+            reason += (f"; a resolved arrival {abs(nearby['delay_ms']):.2f} ms away inside the primary "
+                       f"region reached {nearby['ratio'] * 100:.0f}% of it")
+    else:
+        flags = []
+        if near_equal:
+            flags.append((nearby["ratio"], "near_equal_nearby", nearby))
+        if early_out and early_out["ratio"] >= REF_EARLY_WARN_RATIO:
+            flags.append((early_out["ratio"], "competing_earlier", early_out))
+        if late_out and late_out["ratio"] >= REF_LATE_WARN_RATIO:
+            flags.append((late_out["ratio"], "competing_later", late_out))
+        if any(kind in ("near_equal_nearby", "competing_earlier") for _, kind, _ in flags):
+            confident = False
+        if flags:
+            _, classification, c = max(flags, key=lambda f: (f[0], f[2]["delay_samples"] < 0))
+            gap = abs(c["delay_ms"])
+            if classification == "near_equal_nearby":
+                warning = near_equal_text(c)
+                reason = (f"resolved arrival {gap:.2f} ms {'earlier' if c['delay_samples'] < 0 else 'later'} "
+                          f"inside the {excl_ms:.2f} ms primary region reached {c['ratio'] * 100:.0f}% "
+                          f"(near-equal limit {REF_NEAR_EQUAL_RATIO * 100:.0f}%), valley "
+                          f"{c['valley_ratio'] * 100:.0f}% of its height")
+            elif classification == "competing_earlier":
+                warning = (f"Timing reference has a competing earlier arrival ({gap:.1f} ms earlier, "
+                           f"{c['ratio'] * 100:.0f}% of peak); speaker delay may be sensitive to reflections.")
+                reason = (f"distinct earlier local maximum {gap:.2f} ms before the selected arrival, outside "
+                          f"the {excl_ms:.2f} ms primary region, reached {c['ratio'] * 100:.0f}%")
+            else:
+                warning = (f"Timing reference has a strong competing reflection ({gap:.1f} ms later, "
+                           f"{c['ratio'] * 100:.0f}% of peak).")
+                reason = (f"distinct later local maximum {gap:.2f} ms after the selected arrival, outside "
+                          f"the {excl_ms:.2f} ms primary region, reached {c['ratio'] * 100:.0f}%")
+        elif nearby is not None and nearby["ratio"] >= REF_REPORT_RATIO:
+            classification = "nearby_reflection"
+            reason = (f"resolved arrival {abs(nearby['delay_ms']):.2f} ms "
+                      f"{'earlier' if nearby['delay_samples'] < 0 else 'later'} at "
+                      f"{nearby['ratio'] * 100:.0f}% is below the {REF_NEAR_EQUAL_RATIO * 100:.0f}% "
+                      "near-equal limit; it cannot take over the selection")
+    if reason is None and masked is not None and not masked["local_max"] and masked["ratio"] >= REF_REPORT_RATIO:
+        reason = (f"no competing arrival: the largest sample outside the primary region "
+                  f"({masked['delay_ms']:+.2f} ms, {masked['ratio'] * 100:.0f}%) lies on the flank of a lobe, "
+                  "not on a peak of its own")
 
+    listed = [c for c in genuine if c["ratio"] >= REF_REPORT_RATIO][:REF_MAX_LISTED]
+    behind = {"near_equal_nearby": nearby, "competing_earlier": early_out, "competing_later": late_out,
+              "nearby_reflection": nearby, "direct_selected": secondary}.get(classification)
+    if classification == "direct_selected" and warning and warning.startswith("Timing reference has two"):
+        behind = nearby
     return {
         "arrival": arrival,
         "snr_db": round(snr_db, 1),
@@ -128,6 +336,22 @@ def analyze_timing_reference(rec_head, probe, fs):
         "selected_direct": bool(switched_to_direct),
         "confident": bool(confident),
         "warning": warning,
+        "classification": classification,
+        "ambiguous": bool(not confident and classification != "low_snr"),
+        "reason": reason,
+        "primary_sample": int(k),
+        "secondary_sample": int(secondary["sample"]) if secondary else None,
+        "secondary_delay_ms": float(secondary["delay_ms"]) if secondary else None,
+        "nearby_arrival_ms": float(nearby["delay_ms"]) if nearby else None,
+        "nearby_ratio": float(nearby["ratio"]) if nearby else None,
+        "competing_delay_ms": float(behind["delay_ms"]) if behind else None,
+        "competing_ratio": float(behind["ratio"]) if behind else None,
+        "exclusion_ms": round(excl_ms, 3),
+        "autocorr_width_ms": round(ac["fwhm"] * 1000.0 / fs, 3),
+        "candidates": [{key: c[key] for key in ("sample", "delay_ms", "ratio", "prominence", "valley_ratio",
+                                                 "width_ms", "inside_primary", "near_boundary")}
+                       for c in listed],
+        "masked_max": masked,
     }
 
 
@@ -479,6 +703,191 @@ def check_verification_sweep(rec, ir, sweep, start, fs, prev_ir=None, snr_db=Non
     }
 
 
+def _reference_view(tr):
+    """Classification, the arrival behind it (signed delay ms, ratio) and every listed distinct
+    arrival of one stored timing-reference analysis. Analyses stored before 0.4.9 kept only the
+    former detector's single pick; they are read from early_peak_ms / late_reflection_ms."""
+    kind = tr.get("classification")
+    legacy = kind is None
+    if legacy:
+        w = tr.get("warning") or ""
+        early, late = tr.get("early_peak_ms"), tr.get("late_reflection_ms")
+        if w.startswith("Low timing-reference SNR"):
+            kind = "low_snr"
+        elif tr.get("selected_direct"):
+            kind = "direct_selected"
+        elif w and early is not None:
+            kind = "competing_earlier"
+        elif w and "competing reflection" in w:
+            kind = "competing_later"
+        else:
+            kind = "other" if w else "clean"
+        ratio = tr.get("secondary_ratio")
+        arrivals = [(-float(early), float(ratio or 0.0))] if early is not None else []
+        arrivals += [(float(late), float(ratio or 0.0))] if late is not None else []
+        delay = arrivals[0][0] if arrivals else None
+        tol = 0.2
+    else:
+        delay, ratio = tr.get("competing_delay_ms"), tr.get("competing_ratio")
+        arrivals = [(float(c["delay_ms"]), float(c["ratio"])) for c in tr.get("candidates") or []]
+        tol = 0.5 * float(tr.get("autocorr_width_ms") or 0.4)
+    if kind == "direct_selected" and not tr.get("warning"):
+        kind = "clean"
+    return {"kind": kind, "legacy": legacy, "arrivals": arrivals, "tol": tol,
+            "delay_ms": None if delay is None else float(delay), "ratio": None if ratio is None else float(ratio),
+            "snr_db": tr.get("snr_db"), "warning": tr.get("warning")}
+
+
+def _span(values, fmt="{:.2f}", unit=""):
+    lo, hi = fmt.format(min(values)), fmt.format(max(values))
+    return (lo if lo == hi else f"{lo}–{hi}") + unit
+
+
+def _names(labels):
+    return ", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0]
+
+
+def _selection_shifts(rows):
+    """Arrival each capture locked onto, as a shift (ms) relative to the first capture's choice.
+
+    If two captures locked onto arrivals D ms apart, the first sees a distinct arrival at +D
+    that the other does not, and the other sees one at -D that the first does not.
+    """
+    base = next((v for _, v in rows if any(r >= REF_REPORT_RATIO for _, r in v["arrivals"])), rows[0][1])
+
+    def has(view, d):
+        return any(abs(a - d) <= view["tol"] for a, r in view["arrivals"] if r >= REF_REPORT_RATIO)
+
+    shifts = {}
+    for label, v in rows:
+        shift = 0.0
+        for d, r in base["arrivals"]:
+            if r >= REF_REPORT_RATIO and has(v, -d) and not has(v, d) and not has(base, -d):
+                shift = d
+                break
+        shifts[label] = round(shift, 3)
+    return shifts
+
+
+def consolidate_timing_reference(entries, reference=None, fs=None):
+    """One finding for a timing reference that several captures share.
+
+    Every driver's capture (and a subwoofer delay sync) records the same chirp from the same
+    reference driver, so a property of that chirp repeats once per driver. Delays between
+    drivers stay correct as long as every capture locks onto the same arrival of the chirp;
+    a capture that locks onto an arrival D ms later shifts its driver's delay by D.
+
+    entries: [(label, timing_ref dict)] in capture order. Returns `warning` (needs attention),
+    `note` (informational), `consistent`, `offset_ms` and the per-capture view in `captures`.
+    """
+    rows = [(label, _reference_view(tr)) for label, tr in entries if tr]
+    out = {"warning": None, "note": None, "consistent": True, "offset_ms": None,
+           "captures": [{"label": label, "classification": v["kind"], "delay_ms": v["delay_ms"],
+                         "ratio": v["ratio"], "legacy": v["legacy"]} for label, v in rows]}
+    if not rows:
+        return out
+    shifts = _selection_shifts(rows)
+    for cap in out["captures"]:
+        cap["selection_shift_ms"] = shifts[cap["label"]]
+    levels = sorted(set(shifts.values()))
+    warn, note = [], []
+    if len(levels) > 1:
+        out["consistent"] = False
+        gap = levels[-1] - levels[0]
+        out["offset_ms"] = round(gap, 3)
+        first = [lab for lab, s in shifts.items() if s == levels[0]]
+        last = [lab for lab, s in shifts.items() if s == levels[-1]]
+        warn.append(f"captures locked onto different arrivals {gap:.2f} ms apart ({_names(first)} on the earlier "
+                    f"one, {_names(last)} on the later one), so delays between these drivers may be off by "
+                    f"{gap:.2f} ms; measure again")
+
+    by_kind = {}
+    for label, v in rows:
+        by_kind.setdefault(v["kind"], []).append((label, v))
+
+    def gaps(items):
+        vals = [abs(v["delay_ms"]) for _, v in items if v["delay_ms"] is not None]
+        return _span(vals) if vals else "?"
+
+    def pct(items):
+        vals = [v["ratio"] * 100 for _, v in items if v["ratio"] is not None]
+        return _span(vals, "{:.0f}", "%") if vals else "?"
+
+    def names(items):
+        return _names([label for label, _ in items])
+
+    items = by_kind.get("near_equal_nearby")
+    if items:
+        text = (f"two nearly equal arrivals {gaps(items)} ms apart (the other one reached {pct(items)} of the "
+                f"selected one) in {names(items)}")
+        if out["consistent"]:
+            note.append(f"{text}; every capture locked onto the same one, so delays between drivers are "
+                        f"consistent, but the choice may differ in another measurement and move all arrival "
+                        f"times together by about {gaps(items)} ms")
+        else:
+            warn.append(text)
+    if "competing_earlier" in by_kind:
+        items = by_kind["competing_earlier"]
+        warn.append(f"competing earlier arrival ({gaps(items)} ms earlier, {pct(items)} of peak) in {names(items)}; "
+                    "speaker delay may be sensitive to reflections")
+    if "competing_later" in by_kind:
+        items = by_kind["competing_later"]
+        warn.append(f"strong competing reflection ({gaps(items)} ms later, {pct(items)} of peak) in {names(items)}")
+    if "direct_selected" in by_kind:
+        items = by_kind["direct_selected"]
+        warn.append(f"locked onto an earlier direct arrival in {names(items)} (a reflection {gaps(items)} ms later "
+                    f"reached {pct(items)} of it)")
+    if "low_snr" in by_kind:
+        items = by_kind["low_snr"]
+        snr = [float(v["snr_db"]) for _, v in items if v["snr_db"] is not None]
+        warn.append(f"low signal-to-noise ratio ({_span(snr, '{:.1f}', ' dB') if snr else '?'}) in {names(items)}")
+    for kind in ("other", "invalid"):
+        warn.extend(f"{label}: {v['warning']}" for label, v in by_kind.get(kind, []))
+
+    if fs:
+        # The former check reported the first sample outside its window: often the flank of a lobe
+        edge_ms = (max(1, int(round(REF_PRIMARY_S * fs))) + 1) * 1000.0 / fs
+        if any(v["legacy"] and v["kind"] != "clean" and v["delay_ms"] is not None
+               and abs(abs(v["delay_ms"]) - edge_ms) < 0.006 for _, v in rows):
+            (warn if warn else note).append(
+                f"recorded before 0.4.9 at the edge of the {REF_PRIMARY_S * 1000:.1f} ms window, where that check "
+                "could mistake the flank of a nearer lobe for an arrival; measure again to re-check")
+
+    prefix = f"Timing reference (chirp from {reference})" if reference else "Timing reference"
+    if warn:
+        out["warning"] = f"{prefix}: " + "; ".join(warn) + "."
+    if note:
+        out["note"] = f"{prefix}: " + "; ".join(note) + "."
+    return out
+
+
+_LEGACY_REF_LINE = re.compile(r"^[^:]{1,80}: (Timing reference |Low timing-reference SNR)")
+
+
+def measurement_warnings(meas, audit):
+    """Stored measurement warnings. Measurements made before 0.4.9 stored one timing-reference
+    line per driver; those lines are replaced by the audit's single line per position."""
+    warnings = list(meas.get("warnings") or [])
+    refs = [(q or {}).get("timing_ref") for rows in (meas.get("quality") or {}).values() for q in rows or []]
+    if not any(r and "classification" not in r for r in refs):
+        return warnings
+    kept = [w for w in warnings if not _LEGACY_REF_LINE.match(w)]
+    many = (audit.get("n_positions") or 1) > 1
+    for summary in audit.get("timing_reference") or []:
+        if summary.get("warning"):
+            kept.append((f"Position {summary['position']}: " if many else "") + summary["warning"])
+    return kept
+
+
+def driver_label(cfg, key):
+    """The driver name Measurer uses for a measurement key (s{speaker}w{way} or sub)."""
+    if key == "sub":
+        return "Subwoofer"
+    si, wi = (int(x) for x in key[1:].split("w"))
+    spk = cfg["speakers"][si]["name"]
+    return f"{spk} {cfg['ways'][wi]['name'].lower()}" if len(cfg["ways"]) > 1 else spk
+
+
 def audit_measurement(meas, cfg):
     """Audit stored measurement IRs (and any capture diagnostics) and flag unreliable positions.
 
@@ -492,7 +901,7 @@ def audit_measurement(meas, cfg):
     if "sub" in meas.get("irs", {}):
         keys.append("sub")
     if not keys or keys[0] not in meas.get("irs", {}):
-        return {"status": "good", "excluded_positions": [], "issues": [], "drivers": {}}
+        return {"status": "good", "excluded_positions": [], "issues": [], "drivers": {}, "timing_reference": []}
 
     n_pos = len(meas["irs"][keys[0]])
     capture_q = meas.get("quality") or {}
@@ -526,8 +935,11 @@ def audit_measurement(meas, cfg):
                 "severe": severe,
                 "issues": list(q["issues"]),
             }
-            if ref_info and ref_info.get("warning"):
-                row["issues"].append(ref_info["warning"])
+            if ref_info:
+                # Shared by every driver's capture: reported once per position below
+                view = _reference_view(ref_info)
+                row["timing_ref"] = {"classification": view["kind"], "delay_ms": view["delay_ms"],
+                                     "ratio": view["ratio"], "warning": ref_info.get("warning")}
             if cap and (cap.get("discontinuity") or {}).get("reason"):
                 row["issues"].append(cap["discontinuity"]["reason"])
             if severe and n_pos > 1:
@@ -559,6 +971,28 @@ def audit_measurement(meas, cfg):
         )
 
     any_warn = bool(excluded)
+    # One timing-reference finding per position: the same chirp is captured with every driver
+    reference = driver_label(cfg, f"s0w{n_ways - 1}") if cfg["speakers"] else None
+    timing = []
+    for pi in range(n_pos):
+        entries = []
+        for key in keys:
+            caps = capture_q.get(key) or []
+            ref_info = (caps[pi] or {}).get("timing_ref") if pi < len(caps) else None
+            if ref_info:
+                entries.append((driver_label(cfg, key), ref_info))
+        for t in meas.get("dual_output_timing") or []:
+            if t.get("timing_ref") and int(t.get("position", 1)) == pi + 1:
+                entries.append(("Subwoofer delay sync", t["timing_ref"]))
+        if not entries:
+            continue
+        summary = consolidate_timing_reference(entries, reference, fs)
+        summary["position"] = pi + 1
+        timing.append(summary)
+        for text in (summary["warning"], summary["note"]):
+            if text:
+                any_warn = True
+                issues.append(f"Position {pi + 1}: {text}" if n_pos > 1 else text)
     for key, rows in per_driver.items():
         for r in rows:
             for msg in r["issues"]:
@@ -575,4 +1009,5 @@ def audit_measurement(meas, cfg):
         "valid_indices": [p for p in range(n_pos) if p not in bad_positions],
         "issues": issues,
         "drivers": per_driver,
+        "timing_reference": timing,
     }

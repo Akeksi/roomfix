@@ -621,8 +621,6 @@ class Measurer:
                     meas["warnings"].append(f"{drv['name']}: noisy measurement.")
                 if (cap_q.get("discontinuity") or {}).get("discontinuity"):
                     meas["warnings"].append(f"{drv['name']}: {cap_q['discontinuity']['reason']}")
-                if (cap_q.get("timing_ref") or {}).get("warning"):
-                    meas["warnings"].append(f"{drv['name']}: {cap_q['timing_ref']['warning']}")
                 meas["irs"][drv["key"]].append(ir.astype(np.float32))
                 if drv.get("sub"):  # the room is noisiest in the bass: keep the noise floor too
                     meas["irs"].setdefault("noise_sub", []).append(noise.astype(np.float32))
@@ -643,6 +641,14 @@ class Measurer:
                         meas["gains"].setdefault(drv["key"], []).append(gain)
                         meas.setdefault("dual_output_timing", []).append({"position": pos + 1, **timing})
                 step += 1
+            # Every capture recorded the same reference chirp: one finding per position, not per driver.
+            # (A consistent near-equal pair is informational; the quality audit lists it.)
+            refs = [(d["name"], (meas["quality"][d["key"]][-1] or {}).get("timing_ref")) for d in self.drivers]
+            refs += [("Subwoofer delay sync", t.get("timing_ref")) for t in meas.get("dual_output_timing", [])
+                     if t.get("position") == pos + 1]
+            summary = diagnostics.consolidate_timing_reference(refs, self.ref["name"], fs)
+            if summary["warning"]:
+                meas["warnings"].append((f"Position {pos + 1}: " if n_pos > 1 else "") + summary["warning"])
         self.progress(1.0, "Measurement finished")
         return meas
 
