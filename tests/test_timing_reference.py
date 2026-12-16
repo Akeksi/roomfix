@@ -1,0 +1,347 @@
+"""Regression tests for timing-reference competing-arrival diagnostics.
+
+The reference chirp is matched-filtered and its Hilbert envelope searched for arrivals that
+compete with the selected one. The former detector zeroed +-1.2 ms around the selected arrival
+and took the largest remaining sample, so the falling flank of a lobe at the edge of that
+window (+-59 samples at 48 kHz) was reported as a "competing arrival 1.23 ms away".
+"""
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from roomfix import diagnostics, dsp
+
+RATES = (44100, 48000, 88200, 96000, 192000)
+
+
+def _probe(fs, kind="1way"):
+    # The probes Measurer uses: full-range 1-way speakers, or a multi-way tweeter
+    if kind == "1way":
+        return dsp.log_sweep(fs, 600.0, 4800.0, 0.12)
+    return dsp.log_sweep(fs, 2200.0, 8800.0, 0.10)
+
+
+def _record(fs, arrivals, probe=None, noise=0.0, seed=0, smear=None):
+    """Recording of the chirp: (delay_s, amplitude) arrivals relative to t0, optional smear
+    (an impulse response the chirp passes through, centred) and white noise."""
+    probe = _probe(fs) if probe is None else probe
+    t0 = int(round(0.10 * fs))
+    n = t0 + len(probe) + int(0.15 * fs)
+    rec = np.zeros(n)
+    for delay_s, amp in arrivals:
+        i = t0 + int(round(delay_s * fs))
+        rec[i:i + len(probe)] += amp * probe
+    if smear is not None:
+        rec = np.convolve(rec, smear)[(len(smear) - 1) // 2:][:n]
+    if noise:
+        rec += np.random.default_rng(seed).normal(0.0, noise, n)
+    return rec, probe, t0
+
+
+def _linear_phase_smear(fs, sigma_s, f0=2000.0):
+    """Symmetric (linear-phase) narrow-band response: one broad lobe, no second peak, whose
+    flanks reach well past +-1.2 ms. Models a long linear-phase DSP filter in a TV."""
+    m = int(round(6 * sigma_s * fs))
+    t = (np.arange(2 * m + 1) - m) / fs
+    return np.exp(-0.5 * (t / sigma_s) ** 2) * np.cos(2 * np.pi * f0 * t) / (sigma_s * fs)
+
+
+def _analyze(fs, arrivals, **kw):
+    rec, probe, t0 = _record(fs, arrivals, **kw)
+    info = diagnostics.analyze_timing_reference(rec, probe, fs)
+    info["_t0"] = t0
+    info["_rec"] = rec
+    info["_probe"] = probe
+    return info
+
+
+def _selected_ms(info, fs):
+    return (info["arrival"] - info["_t0"]) * 1000.0 / fs
+
+
+@pytest.mark.parametrize("fs", RATES)
+def test_reference_autocorrelation_width_is_sample_rate_independent(fs):
+    for kind, expected_ms in (("1way", 0.34), ("2way", 0.206)):
+        ac = diagnostics.reference_autocorrelation(_probe(fs, kind), fs)
+        assert ac["fwhm"] * 1000.0 / fs == pytest.approx(expected_ms, abs=0.01)
+        # Its own sidelobes stay far below any reported arrival (50 %)
+        assert ac["bound"][int(np.ceil(ac["fwhm"]))] < 0.45
+        assert ac["bound"][int(round(0.0012 * fs))] < 0.15
+
+
+@pytest.mark.parametrize("fs", RATES)
+def test_isolated_chirp_has_no_competing_arrival(fs):
+    info = _analyze(fs, [(0.0, 1.0)])
+    assert info["warning"] is None
+    assert info["classification"] == "clean"
+    assert info["confident"] is True and info["ambiguous"] is False
+    assert info["candidates"] == [] and info["secondary_ratio"] == 0.0
+    assert info["early_peak_ms"] is None and info["late_reflection_ms"] is None
+    assert abs(_selected_ms(info, fs)) < 0.01
+    assert info["exclusion_ms"] == pytest.approx(1.2, abs=0.011)
+
+
+@pytest.mark.parametrize("fs", RATES)
+@pytest.mark.parametrize("sigma_ms", (1.6, 2.2))
+def test_correlation_shoulder_crossing_boundary_is_not_an_arrival(fs, sigma_ms):
+    info = _analyze(fs, [(0.0, 1.0)], smear=_linear_phase_smear(fs, sigma_ms * 1e-3))
+    masked = info["masked_max"]
+    # The former detector's pick: the first sample outside the window, high on the flank...
+    assert abs(abs(masked["delay_ms"]) - info["exclusion_ms"]) < 0.05
+    assert masked["ratio"] >= 0.70
+    # ...which is not a peak of its own
+    assert masked["local_max"] is False
+    assert info["classification"] == "clean"
+    assert info["warning"] is None and info["confident"] is True
+    assert info["early_peak_ms"] is None and info["late_reflection_ms"] is None
+    assert "flank" in info["reason"]
+    assert abs(_selected_ms(info, fs)) < 0.02
+
+
+@pytest.mark.parametrize("fs", RATES)
+def test_real_local_maximum_first_sample_outside_boundary_is_detected(fs):
+    excl = max(1, int(round(0.0012 * fs)))
+    first_out = (excl + 1) / fs  # 59 samples (1.229 ms) at 48 kHz
+
+    early = _analyze(fs, [(0.0, 1.0), (-first_out, 0.8)])
+    assert early["classification"] == "competing_earlier"
+    assert early["confident"] is False
+    assert early["early_peak_ms"] == pytest.approx(first_out * 1000.0, abs=0.03)
+    assert "competing earlier arrival" in early["warning"]
+    assert early["masked_max"]["local_max"] is True
+    cand = early["candidates"][0]
+    assert cand["inside_primary"] is False and cand["near_boundary"] is True
+    assert cand["prominence"] > 0.3
+    assert abs(_selected_ms(early, fs)) < 0.02  # selection unchanged: stays on the stronger one
+
+    late = _analyze(fs, [(0.0, 1.0), (first_out, 0.9)])
+    assert late["classification"] == "competing_later"
+    assert late["late_reflection_ms"] == pytest.approx(first_out * 1000.0, abs=0.03)
+    assert "strong competing reflection" in late["warning"]
+
+
+# Delay (ms, negative = earlier), amplitude -> expected classification and selected arrival (ms)
+REFLECTIONS = [
+    (+0.80, 0.75, "nearby_reflection", 0.0),
+    (-0.80, 0.75, "nearby_reflection", 0.0),
+    (+0.80, 0.95, "near_equal_nearby", 0.0),
+    (-0.80, 0.95, "near_equal_nearby", 0.0),
+    (+1.15, 0.75, "nearby_reflection", 0.0),
+    (-1.15, 0.75, "nearby_reflection", 0.0),
+    (+1.15, 0.95, "near_equal_nearby", 0.0),
+    (-1.15, 0.95, "near_equal_nearby", 0.0),
+    (+1.23, 0.75, "clean", 0.0),
+    (-1.23, 0.75, "competing_earlier", 0.0),
+    (+1.23, 0.95, "competing_later", 0.0),
+    (-1.23, 0.95, "competing_earlier", 0.0),
+    (+1.50, 0.75, "clean", 0.0),
+    (-1.50, 0.75, "direct_selected", -1.50),
+    (+1.50, 0.95, "competing_later", 0.0),
+    (-1.50, 0.95, "direct_selected", -1.50),
+    (+2.00, 0.75, "clean", 0.0),
+    (-2.00, 0.75, "direct_selected", -2.00),
+    (+2.00, 0.95, "competing_later", 0.0),
+    (-2.00, 0.95, "direct_selected", -2.00),
+    (+9.80, 0.75, "clean", 0.0),
+    (-9.80, 0.75, "direct_selected", -9.80),
+    (+9.80, 0.95, "competing_later", 0.0),
+    (-9.80, 0.93, "direct_selected", -9.80),
+]
+
+
+@pytest.mark.parametrize("delay_ms,amp,expected,selected_ms", REFLECTIONS)
+def test_reflection_matrix(delay_ms, amp, expected, selected_ms):
+    fs = 48000
+    info = _analyze(fs, [(0.0, 1.0), (delay_ms * 1e-3, amp)])
+    assert info["classification"] == expected
+    # Overlapping lobes pull the envelope peaks together by up to ~0.1 ms at 0.8 ms spacing
+    assert _selected_ms(info, fs) == pytest.approx(selected_ms, abs=0.05)
+    if expected in ("near_equal_nearby", "competing_earlier", "competing_later", "direct_selected"):
+        assert info["warning"]
+    else:
+        assert info["warning"] is None
+    if expected == "near_equal_nearby":
+        assert info["confident"] is False and info["ambiguous"] is True
+        assert info["nearby_arrival_ms"] == pytest.approx(delay_ms, abs=0.1)
+        assert info["nearby_ratio"] >= 0.85
+        assert f"{abs(info['nearby_arrival_ms']):.2f} ms apart" in info["warning"]
+        assert "primary region" in info["reason"]
+    if expected == "nearby_reflection":
+        assert info["confident"] is True
+        assert info["nearby_arrival_ms"] == pytest.approx(delay_ms, abs=0.1)
+        assert 0.5 <= info["nearby_ratio"] < 0.85
+        assert "cannot take over" in info["reason"]
+    if expected == "competing_earlier":
+        assert info["confident"] is False
+        assert info["early_peak_ms"] == pytest.approx(-delay_ms, abs=0.03)
+    if expected == "competing_later":
+        assert info["late_reflection_ms"] == pytest.approx(delay_ms, abs=0.05)
+    if expected == "direct_selected":
+        assert info["selected_direct"] is True
+        assert f"{-delay_ms:.1f} ms later" in info["warning"]
+    if expected == "clean" and delay_ms > 0:
+        # A weaker later arrival is still recorded, without a warning
+        assert info["late_reflection_ms"] == pytest.approx(delay_ms, abs=0.05)
+    if not info["selected_direct"]:
+        # Nothing but the diagnostics changed: the arrival is still the envelope maximum
+        assert info["arrival"] == pytest.approx(dsp.find_arrival(info["_rec"], info["_probe"])[0], abs=1e-9)
+
+
+def test_historical_9_8_ms_competing_arrival_still_reported():
+    """Two copies of the chirp 9.8 ms apart, the earlier one at 93 % (13 Dec 2026 archive)."""
+    fs = 48000
+    info = _analyze(fs, [(0.0, 0.93), (0.0098, 1.0)], noise=1e-4, seed=7)
+    assert info["selected_direct"] is True
+    assert abs(_selected_ms(info, fs)) < 0.02
+    assert info["secondary_ratio"] == pytest.approx(1 / 0.93, abs=0.02)
+    assert "9.8 ms later" in info["warning"]
+
+
+def test_existing_earlier_direct_preference_is_unchanged():
+    fs = 48000
+    info = _analyze(fs, [(0.0, 0.30), (0.0098, 0.345)], noise=1e-4, seed=123)
+    assert info["selected_direct"] is True and info["confident"] is True
+    assert abs(_selected_ms(info, fs)) < 0.05
+    assert info["secondary_ratio"] > 1.0
+    assert "earlier direct arrival" in info["warning"]
+
+
+@pytest.mark.parametrize("gap_ms", (1.0, 3.0))
+def test_equal_amplitude_arrivals_are_flagged(gap_ms):
+    fs = 48000
+    info = _analyze(fs, [(0.0, 1.0), (gap_ms * 1e-3, 1.0)], noise=1e-4, seed=11)
+    assert info["warning"]
+    assert info["secondary_ratio"] == pytest.approx(1.0, abs=0.05)
+    if gap_ms < 1.2:
+        assert info["classification"] == "near_equal_nearby" and info["confident"] is False
+    else:
+        assert info["classification"] in ("competing_later", "direct_selected")
+    assert abs(_selected_ms(info, fs)) < 0.05  # the earlier of the two
+
+
+@pytest.mark.parametrize("noise,snr_lo,snr_hi", ((0.3, 40.0, 46.0), (2.0, 24.0, 30.0), (4.0, 18.0, 23.0)))
+def test_noisy_isolated_chirp_stays_clean(noise, snr_lo, snr_hi):
+    fs = 48000
+    for seed in range(12):
+        info = _analyze(fs, [(0.0, 1.0)], noise=noise, seed=seed)
+        assert snr_lo < info["snr_db"] < snr_hi
+        assert info["classification"] == "clean" and info["warning"] is None
+        assert info["candidates"] == []
+        assert abs(_selected_ms(info, fs)) < 0.05
+
+
+def test_noisy_near_equal_pair_is_ambiguous_and_weaker_pair_is_not():
+    """At ~28 dB SNR noise alone makes the selection swap within a 95 % pair but never within
+    a 75 % pair. Every capture of the 95 % pair is flagged; at ~33 dB the 75 % pair never is
+    (its measured ratio spreads by +-0.02 there, +-0.04 at 28 dB)."""
+    fs = 48000
+    swaps = 0
+    for seed in range(30):
+        info = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.95)], noise=2.0, seed=seed)
+        assert info["classification"] == "near_equal_nearby"
+        assert abs(info["nearby_arrival_ms"]) == pytest.approx(1.15, abs=0.05)
+        swaps += _selected_ms(info, fs) > 0.5
+        weak = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.75)], noise=2.0, seed=seed)
+        assert abs(_selected_ms(weak, fs)) < 0.05
+        weak = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.75)], noise=1.0, seed=seed)
+        assert weak["classification"] == "nearby_reflection" and weak["warning"] is None
+    assert swaps >= 1
+
+
+def test_low_snr_reference():
+    fs = 48000
+    info = _analyze(fs, [(0.0, 1.0)], noise=20.0, seed=1)
+    assert info["snr_db"] < 18.0
+    assert info["classification"] == "low_snr"
+    assert info["confident"] is False and info["ambiguous"] is False
+    assert "Low timing-reference SNR" in info["warning"]
+
+
+SR_CASES = [
+    ("isolated", [(0.0, 1.0)], None, "clean", None),
+    ("shoulder", [(0.0, 1.0)], 2.2, "clean", None),
+    ("near-equal later 1.15", [(0.0, 1.0), (1.15e-3, 0.95)], None, "near_equal_nearby", 1.15),
+    ("near-equal earlier 1.15", [(0.0, 1.0), (-1.15e-3, 0.95)], None, "near_equal_nearby", -1.15),
+    ("nearby later 0.8", [(0.0, 1.0), (0.8e-3, 0.75)], None, "nearby_reflection", 0.8),
+    ("later 1.25", [(0.0, 1.0), (1.25e-3, 0.9)], None, "competing_later", None),
+    ("later 1.5", [(0.0, 1.0), (1.5e-3, 0.95)], None, "competing_later", None),
+    ("earlier 9.8", [(0.0, 1.0), (-9.8e-3, 0.93)], None, "direct_selected", None),
+]
+
+
+@pytest.mark.parametrize("fs", RATES)
+@pytest.mark.parametrize("kind", ("1way", "2way"))
+@pytest.mark.parametrize("name,arrivals,smear_ms,expected,nearby_ms", SR_CASES, ids=[c[0] for c in SR_CASES])
+def test_supported_sample_rates_classify_alike(fs, kind, name, arrivals, smear_ms, expected, nearby_ms):
+    probe = _probe(fs, kind)
+    smear = None
+    if smear_ms:
+        smear = _linear_phase_smear(fs, smear_ms * 1e-3, 2000.0 if kind == "1way" else 4000.0)
+    info = _analyze(fs, arrivals, probe=probe, smear=smear)
+    assert info["classification"] == expected
+    if nearby_ms is not None:
+        # peak pulling of overlapping lobes: within 0.1 ms
+        assert info["nearby_arrival_ms"] == pytest.approx(nearby_ms, abs=0.1)
+
+
+def test_tv_stand_pair_model():
+    """Parametric model of the LG OLED55B16LA Stand-mode reference (archive 14-15 Dec 2026):
+    two arrivals 54 samples (1.125 ms) apart at 48 kHz with 94-96 % amplitude ratio. The former
+    detector reported the flank at 59 samples (1.23 ms, 70-80 %)."""
+    fs = 48000
+    for second, amp in ((-54 / fs, 0.94), (54 / fs, 0.96)):
+        info = _analyze(fs, [(0.0, 1.0), (second, amp)], noise=1e-3, seed=2)
+        assert info["masked_max"]["local_max"] is False
+        assert abs(info["masked_max"]["delay_ms"]) == pytest.approx(1.229, abs=0.001)
+        assert info["classification"] == "near_equal_nearby"
+        assert info["nearby_arrival_ms"] == pytest.approx(second * 1000.0, abs=0.03)
+        assert info["candidates"][0]["near_boundary"] is True
+        assert info["candidates"][0]["inside_primary"] is True
+        assert "1.23" not in info["warning"] and "1.2 ms" not in info["warning"]
+
+
+def test_result_is_json_serializable():
+    info = _analyze(48000, [(0.0, 1.0), (1.15e-3, 0.95), (0.0098, 0.9)])
+    clean = {k: v for k, v in info.items() if not k.startswith("_") and k != "arrival"}
+    assert json.loads(json.dumps(clean)) == clean
+
+
+ARCHIVE = os.environ.get("ROOMFIX_FIXTURE_DIR")
+
+
+@pytest.mark.skipif(not ARCHIVE, reason="set ROOMFIX_FIXTURE_DIR to a read-only copy of archived measurements")
+def test_archived_measurements_reconstructed():
+    """APPROXIMATION: raw chirp recordings are not archived. The reference recording is
+    rebuilt as (left speaker IR, aligned to the reference arrival) convolved with the chirp.
+    Every archived 1.23 ms competing-arrival report must turn out to be a lobe flank."""
+    files = sorted(Path(ARCHIVE).rglob("*.npz"))
+    checked = 0
+    for path in files:
+        with np.load(path) as data:
+            if "meta" not in data.files or "s0w0" not in data.files:
+                continue
+            meta = json.loads(str(data["meta"]))
+            ir = np.asarray(data["s0w0"][0], dtype=float)
+        refs = [(q or {}).get("timing_ref") for q in (meta.get("quality") or {}).get("s0w0", [])]
+        ref = refs[0] if refs else None
+        if not ref:
+            continue
+        fs = int(meta["fs"])
+        probe = _probe(fs)
+        lead = int(0.0625 * fs)
+        rec = np.concatenate([np.zeros(lead), np.convolve(ir, probe)[:int(0.17 * fs) + len(probe)]])
+        info = diagnostics.analyze_timing_reference(rec, probe, fs)
+        old_ms = ref.get("early_peak_ms") or ref.get("late_reflection_ms")
+        if old_ms is not None and abs(old_ms - 1.23) < 0.005:
+            checked += 1
+            masked = info["masked_max"]
+            assert masked["local_max"] is False, path.name
+            assert abs(masked["delay_ms"]) == pytest.approx(1.229, abs=0.001)
+            assert info["classification"] == "near_equal_nearby", path.name
+            assert 1.0 < abs(info["nearby_arrival_ms"]) < 1.2
+            # same side as the archived report
+            assert np.sign(info["nearby_arrival_ms"]) == (-1 if ref.get("early_peak_ms") else 1)
+    assert checked >= 1
