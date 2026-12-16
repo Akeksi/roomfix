@@ -22,7 +22,7 @@ import math
 import numpy as np
 from scipy import signal
 
-from . import config, crossover, diagnostics, dsp, peq
+from . import config, crossover, diagnostics, dsp, peq, verification_report
 from .measure import PRE, protect_response
 
 NFFT = 1 << 16
@@ -863,7 +863,7 @@ def signature(result):
     }
 
 
-def attach_verification(result, cfg, meas, cal=None, verify_irs=None):
+def attach_verification(result, cfg, meas, cal=None, verify_irs=None, sweeps=None):
     """Overlay verified impulse responses onto an already-computed design dict in place."""
     if verify_irs is None or not result:
         return result
@@ -876,19 +876,22 @@ def attach_verification(result, cfg, meas, cal=None, verify_irs=None):
     shift = float(result["shift"])
     sub = result.get("sub")
     notes = result.setdefault("warnings", [])
+    reports = []
     for si, c in enumerate(result["curves"]):
         if si >= len(verify_irs):
             continue
         h = np.fft.rfft(verify_irs[si], NFFT) / mic
         c["verified"] = _smooth_db(f, np.abs(h) ** 2, FINE) - common + headroom + shift
+        c["verified_raw"] = c["verified"].copy()
+        sweep = sweeps[si] if sweeps and si < len(sweeps) else {}
+        reports.append(verification_report.channel(result, cfg, meas, si, f, mic, h, c["verified"], sweep))
         f_lo, f_hi = c["range"]
         win = _arrival_band_window(f, f_lo, f_hi)
         c["verified_arrival_ms"] = round((_earliest_direct_peak(np.fft.irfft(h * win, NFFT), fs, band=win) / fs - PRE)
                                           * 1000, 3)
         if sub and sub["device"]:
             # measured through the system audio path: neither its volume nor its latency is known
-            mid = (GRID >= 200) & (GRID <= 5000)
-            c["verified"] += float(np.mean((c["predicted"] - c["verified"])[mid]))
+            c["verified"] += reports[-1]["normalization_db"] or 0
             c["verified_arrival_ms"] = None
             fc = sub.get("crossover", config.sub(cfg)["crossover"])
             around = (GRID >= fc / 1.4) & (GRID <= fc * 1.4)
@@ -901,6 +904,7 @@ def attach_verification(result, cfg, meas, cal=None, verify_irs=None):
                 notes.append(f"Subwoofer and speakers do not add up as predicted around {fc:g} Hz "
                              f"({detail}). A timing change is one possible cause. "
                              "Press \"Measure result again\" with the microphone in the same position.")
+    result["verification_report"] = verification_report.summarize(reports)
     return result
 
 

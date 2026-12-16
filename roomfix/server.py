@@ -196,7 +196,9 @@ class App:
             match, timestamp, irs, sweeps = verification.load(path, len(self.cfg["speakers"]))
             if match != key:
                 raise ValueError("Verification settings differ.")
-            result = design.design(self.cfg, self.meas, self.calibration(), irs)
+            cal = self.calibration()
+            result = design.design(self.cfg, self.meas, cal)
+            design.attach_verification(result, self.cfg, self.meas, cal, irs, sweeps)
             repeatability = []
             if self.verification and self.verification[0] == key:
                 latest_irs = self.verification[2]
@@ -207,6 +209,7 @@ class App:
                         rep["name"] = spk["name"]
                         repeatability.append(rep)
             return {"verified_at": timestamp, "verification_sweeps": sweeps,
+                    "verification_report": result["verification_report"],
                     "repeatability": repeatability,
                     "curves": [c["verified"] for c in result["curves"]]}
 
@@ -218,7 +221,7 @@ class App:
             result = design.design(self.cfg, self.meas, cal, None)
             info = {"warnings": []}
             saved = self._history(self._verification_key(result), info, verify_irs, sweeps)
-            design.attach_verification(result, self.cfg, self.meas, cal, saved)
+            design.attach_verification(result, self.cfg, self.meas, cal, saved, info.get("verification_sweeps"))
             result["warnings"].extend(info.pop("warnings"))
             result.update(info)
             self.design = result

@@ -546,8 +546,8 @@ class ContinuousCalibration:
         self.guard.resume_routes()
         self._route_key = None
 
-    def native_reading(self):
-        return self._native_req("reading").get("reading")
+    def native_reading(self, *, include_events=False):
+        return self._native_req("reading", include_events=include_events).get("reading")
 
     def inject_play(self, signal_f32, hold_ms=3000):
         """Push float32 interleaved test audio directly into the running Rust capture fan-out."""
@@ -596,19 +596,28 @@ class ContinuousCalibration:
         ch = 1 if arr.ndim == 1 else int(arr.shape[1])
         return 0 < ch <= getattr(self, "_capture_channels", 2)
 
-    def _playrec_direct(self, audio_dev, signal, extra):
+    def _playrec_direct(self, audio_dev, signal, extra, timing=None):
         arr = np.ascontiguousarray(signal, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr[:, None]
         frames = int(arr.shape[0])
         rec_frames = frames + int(round(float(extra) * audio_dev.fs))
         hold_ms = min(5000, max(1000, int((float(extra) + 1.5) * 1000)))
+
+        def inject():
+            # Windows perf_counter shares the native clock watch's QPC timebase.
+            started = time.perf_counter()
+            self.inject_play(arr, hold_ms=hold_ms)
+            if timing is not None:
+                timing.update(inject_request_s=started, inject_ack_s=time.perf_counter())
+
         try:
-            return audio_dev.capture_only(
-                rec_frames,
-                on_started=lambda: self.inject_play(arr, hold_ms=hold_ms),
-            )
+            if timing is not None:
+                timing["capture_request_s"] = time.perf_counter()
+            return audio_dev.capture_only(rec_frames, on_started=inject)
         finally:
+            if timing is not None:
+                timing["capture_return_s"] = time.perf_counter()
             self.inject_clear()
 
     def play_wake(self, audio_dev, cable_signal, silence_after_s=0.5):
@@ -698,22 +707,23 @@ class ContinuousCalibration:
             before = self.buffers() if len(self.outputs) == 2 else {}
             driven, actual_scale = self.drive_to_cable(out)
             direct = self._can_direct_inject(audio_dev, driven)
+            playback = {}
             cable_out = None if direct else audio_dev.system_output()
             audio_dev.live_pair = self
             try:
                 if len(self.outputs) == 2:
                     with audio.sweep_trace(self) as trace:
-                        rec = (self._playrec_direct(audio_dev, driven, extra) if direct
+                        rec = (self._playrec_direct(audio_dev, driven, extra, playback) if direct
                                else audio_dev.playrec(driven, extra, cable_out))
                         after = self.buffers()
                 else:
                     trace, after = [], {}
-                    rec = (self._playrec_direct(audio_dev, driven, extra) if direct
+                    rec = (self._playrec_direct(audio_dev, driven, extra, playback) if direct
                            else audio_dev.playrec(driven, extra, cable_out))
             finally:
                 audio_dev.live_pair = None
             recs.append(rec / actual_scale if actual_scale > 0 else rec)
-            info = {"before": before, "after": after, "trace": trace,
+            info = {"before": before, "after": after, "trace": trace, "playback": playback,
                     "mode": "live", "pids": list(self.pids), "volume_db": self.volume,
                     "backend": self.backend, "ready": ready, "direct_inject": bool(direct),
                     "sweep_peak_dbfs": round(float(20 * np.log10(max(float(np.max(np.abs(driven))), 1e-12)) + self.volume), 1)}

@@ -506,6 +506,65 @@ function sweepDetails(title, sweeps) {
   return box;
 }
 
+function verificationSummary(report, title) {
+  const box = el("section", {}, el("h3", {textContent: title}));
+  const line = (tag, values) => el("tr", {}, ...values.map(textContent => el(tag, {textContent})));
+  const scroll = table => el("div", {className: "scroll"}, table);
+  const number = x => Number.isFinite(x) ? x.toFixed(2) : "—";
+  const signed = x => (x > 0 ? "+" : "") + number(x);
+  const pair = x => x ? number(x.rms) + " / " + signed(x.mean) : "—";
+  const table = el("table", {}, line("th", ["Channel", "Bass", "Treble", "Main Δ (dB)", "Sub Δ time", "Sub Δ level", "Fit", "Engine"]));
+  const detail = el("details", {}, el("summary", {textContent: "Accuracy, fit and event details"}),
+    el("p", {className: "muted", textContent:
+      "Cells show RMS / signed mean in dB. Raw retains level changes. Normalized uses a single 200–5000 Hz offset per channel. Design error compares prediction with target."}));
+  for (const r of report.channels) {
+    const fit = r.fit, engine = r.engine;
+    const reliable = fit && fit.confidence !== "low" && r.validity !== "invalid";
+    const rms = b => number(r.bands[b].prediction?.normalized?.rms);
+    const status = engine.events.length ? [...new Set(engine.events.map(e =>
+      e.phase === "boundary" ? "near bass boundary" : e.phase + " bass"))].join(", ") : engine.status;
+    table.append(line("td", [r.name, rms("40-200"), rms("1500-16000"),
+      signed(r.validity === "invalid" ? null : fit ? fit.main_db : -r.normalization_db),
+      reliable ? signed(fit.delay_ms) + " ms" : "—", reliable ? signed(fit.relative_db) + " dB" : "—",
+      fit ? fit.confidence + " · " + fit.timing : "—", status]));
+    detail.append(el("p", {textContent: `${r.name} · Sweep ${r.validity} · Normalization ${signed(r.normalization_db)} dB`}));
+    const bands = el("table", {}, line("th", ["Hz", "Bins", "Raw − predicted", "Normalized − predicted",
+      "Raw − target", "Normalized − target", "Design error"]));
+    for (const [band, v] of Object.entries(r.bands))
+      bands.append(line("td", [band, v.bins + "/" + v.total, pair(v.prediction?.raw),
+        pair(v.prediction?.normalized), pair(v.target?.raw), pair(v.target?.normalized), pair(v.design_target)]));
+    detail.append(scroll(bands));
+    if (fit && Number.isFinite(fit.delay_ms)) {
+      detail.append(el("p", {textContent:
+        `Acoustic fit (${fit.confidence} confidence) · ${signed(fit.delay_ms)} ± ${number(fit.uncertainty_ms)} ms · ` +
+        `${signed(fit.relative_db)} ± ${number(fit.uncertainty_db)} dB · Bass correlation ${signed(fit.correlation_ms)} ms · ` +
+        `Common alignment ${signed(fit.common_ms)} ms. ${fit.reasons.join(". ")}`}));
+    } else if (fit) detail.append(el("p", {textContent: fit.reasons.join(". ")}));
+    if (engine.status !== "unavailable") detail.append(el("p", {textContent:
+      "Estimated bass playback window " + engine.bass_window_s.map(number).join("–") +
+      " s (" + engine.timebase + ")" + (engine.capture_bass_frames
+        ? " · Microphone frames " + engine.capture_bass_frames.join("–") : "")}));
+    for (const e of engine.events) {
+      const slot = e.slot == null ? "" : e.slot ? "Sub · " : "Main · ";
+      const frames = Number.isFinite(e.frames) ? " · " + signed(e.frames) + " frames" : "";
+      detail.append(el("p", {textContent: slot + e.kind + frames + " · " + e.phase + " bass · " +
+        e.interval_s.map(number).join("–") + " s (" + engine.timebase + ")" +
+        (e.evidence ? " · " + e.evidence.replaceAll("_", " ") : "")}));
+    }
+    if (engine.bass_at_risk || engine.reference_at_risk || r.validity === "invalid")
+      box.append(el("p", {className: "bad", textContent: r.name + " · Check sweep quality and repeat with stable playback."}));
+  }
+  box.append(scroll(table), el("p", {className: "muted", textContent:
+    "Bass (40–200 Hz) and treble (1.5–16 kHz) show normalized RMS error vs prediction in dB. Main Δ retains level. Positive sub values mean later or louder relative to the main speaker."}));
+  if (report.consistent != null) detail.append(el("p", {textContent:
+    `Channel spread ${number(report.spread_ms)} ms / ${number(report.spread_db)} dB · ${report.consistent ? "consistent" : "inconsistent"}`}));
+  detail.append(el("p", {className: "muted", textContent:
+    "Timing estimates depend on the room and microphone position. The ± values estimate fit uncertainty. Acoustic delay alone cannot identify a device clock slip."}));
+  for (const msg of report.warnings) box.append(el("p", {className: "bad", textContent: msg}));
+  box.append(detail);
+  return box;
+}
+
 function verificationHistory(charts, plots) {
   const menu = el("select", {}, el("option", {value: "", textContent: "Latest only"}));
   for (const stamp of D.earlier_checks)
@@ -526,6 +585,7 @@ function verificationHistory(charts, plots) {
       if (current !== D || stamp !== menu.value) return;
       status.replaceChildren();
       plots(check);
+      if (check.verification_report) status.append(verificationSummary(check.verification_report, "Earlier check"));
       D.curves.forEach((c, i) => {
         const changes = D.freq.flatMap((f, j) => f >= 40 && f <= 200 &&
           Number.isFinite(c.verified?.[j]) && Number.isFinite(check.curves[i]?.[j])
@@ -674,6 +734,7 @@ function renderResult() {
       responses.append(chart(`${c.name}: frequency response (dB)`, D.freq, series, c.range, bands));
     });
   }
+  if (D.verification_report) charts.append(verificationSummary(D.verification_report, "Verification"));
   if (D.verified_at && D.sub?.device) charts.append(sweepDetails("Latest sweep timing", D.verification_sweeps));
   if (D.earlier_checks?.length) verificationHistory(charts, plots);
   charts.append(responses);
