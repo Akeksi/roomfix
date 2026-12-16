@@ -70,7 +70,12 @@ td.num { font-variant-numeric: tabular-nums; }
 .now { font-size: 17px; font-weight: 600; min-height: 1.5em; }
 .prompt { border: 1px solid var(--s1); border-radius: 8px; padding: 4px 14px 14px; margin-top: 10px; }
 .result { font-weight: 600; }
-.result.bad, p.bad { color: var(--bad); }
+.result.bad, p.bad, span.bad { color: var(--bad); }
+.target-status {
+  margin: 6px 0 8px; padding: 8px 12px; border-left: 3px solid var(--s1);
+  background: var(--shade); border-radius: 4px; font-size: 13.5px; color: var(--ink2);
+}
+.target-status.warn { border-left-color: var(--bad); color: var(--ink); }
 .quality-info {
   margin: 8px 0; padding: 8px 12px; border-left: 3px solid var(--bad);
   background: var(--shade); border-radius: 4px; font-size: 13.5px;

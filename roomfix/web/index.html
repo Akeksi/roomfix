@@ -121,6 +121,7 @@
     <div id="charts"></div>
     <div id="sub-analysis" class="sub-analysis" hidden></div>
     <h3>Target curve</h3>
+    <p id="target-active" class="target-status"></p>
     <div class="grid">
       <label data-help="The target is the frequency response roomfix aims for. Flat sounds thin in a room; most people prefer some bass lift and gently falling treble.">Preset<select id="preset">
         <option value="">Custom</option>
@@ -136,11 +137,14 @@
       <label data-help="More filters follow the target more closely; fewer give a gentler correction.">Filters per speaker <output id="n_filters-o"></output><input id="n_filters" type="range" min="1" max="20" step="1"></label>
       <label data-help="Nothing is corrected below this frequency. Empty: from where the speaker starts to play.">Correct from (Hz, empty = auto)<input id="f_min" type="number" min="10" max="20000"></label>
       <label data-help="Nothing is corrected above this frequency. Enter for example 500 to correct only the room and leave the character of the speakers alone.">Correct up to (Hz, empty = auto)<input id="f_max" type="number" min="10" max="20000"></label>
-      <label class="check" data-help="Below 400 Hz, follows your target curve to tame room modes. Above 400 Hz, smooths sharp irregularities and matches left and right to each other while keeping the speakers' own natural treble balance."><input id="natural_hf" type="checkbox"> Keep natural treble (&gt;400 Hz)</label>
+      <label class="check" data-help="Below 600 Hz, follows your target curve to tame room modes. Smoothly blends over 600–1200 Hz into a bounded (−3 to +2 dB) 0.75-octave smoothed speaker balance, preserving natural tonal character while preventing large resonances from becoming the target. Overridden if custom curve points modify frequencies above 600 Hz."><input id="natural_hf" type="checkbox"> Keep natural treble (&gt;600 Hz, bounded)</label>
     </div>
-    <details><summary>Custom curve</summary>
-      <p class="muted">One "frequency dB" pair per line, added on top of the settings above. Example: <code>3000 -2</code>.
-        <button id="points-file-btn" type="button">Load file</button><input id="points-file" type="file" hidden></p>
+    <details id="points-wrap"><summary>Custom curve <span id="points-badge" class="muted"></span></summary>
+      <p class="muted">One "frequency dB" pair per line (at least 2 pairs), added on top of tilt and bass boost.
+        Non-zero points above 600 Hz override Natural Treble instead of stacking with it. Example: <code>3000 -2</code>.
+        <button id="points-file-btn" type="button">Load file</button>
+        <button id="points-clear" type="button">Clear points</button>
+        <input id="points-file" type="file" hidden></p>
       <textarea id="points" rows="5" spellcheck="false"></textarea>
     </details>
     <h3 data-help="On top of what was measured: for a whole speaker, one of its drivers, or the subwoofer. The EQ is not fitted to them, so it does not undo them. Press Apply correction to hear them: while the output devices stay the same, the correction changes without a pause. A new measurement starts without them; the corrections saved before keep theirs.">Changes by hand</h3>
