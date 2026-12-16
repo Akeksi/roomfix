@@ -480,6 +480,7 @@ class Measurer:
         snr = float(dsp.db(np.abs(seen[k]) / max(np.sqrt(np.mean(idle ** 2)), 1e-12)))
         if verification is not None:
             anchor = verification_anchor(h[:len(rec) - start], self.fs)
+            verification["anchor_samples"] = int(anchor)
             verification["peak_minus_anchor_ms"] = round((k - anchor) * 1000 / self.fs, 3)
             k = anchor
         s0 = k - int(PRE * self.fs)
@@ -738,6 +739,8 @@ class Measurer:
                                    f"Choose “Measure result again” under Result to retry. {exc}") from exc
             for si, (rec, g, timing) in enumerate(zip(recs, gains, self.verification_sweeps, strict=True)):
                 ir, _, snr, _ = self._peak_ir(rec, sweep, int(0.3 * fs), verification=timing)
+                timing["sweep"] = dict(lead_frames=int(.3 * fs), frames=len(sweep),
+                                       start_hz=15., end_hz=22000.)
                 prev_ir = previous_irs[si] if previous_irs is not None and si < len(previous_irs) else None
                 enforced = bool(active or timing.get("mode") == "fixed")
                 check = diagnostics.check_verification_sweep(

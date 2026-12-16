@@ -16,12 +16,14 @@ def sweep_trace(engines):
     start = time.monotonic()
 
     def read():
+        requested = time.perf_counter()
         try:
-            row = (engines.native_reading() if getattr(engines, "engine_backend", None) == "rust"
+            row = (engines.native_reading(include_events=True) if getattr(engines, "engine_backend", None) == "rust"
                    else monitor.read_pair(outputs, engines.sample))
         except Exception:
             row = None  # telemetry is optional, even if a device disconnects
-        samples.append({"elapsed_s": round(time.monotonic() - start, 3), **(row or {})})
+        samples.append({"elapsed_s": round(time.monotonic() - start, 3),
+                        "request_qpc_s": requested, "qpc_s": time.perf_counter(), **(row or {})})
 
     def poll():
         try:
