@@ -56,7 +56,7 @@ DEFAULT = {
         "max_cut": 12.0,
         "f_min": None,              # correction range, None = detect from the speaker
         "f_max": None,
-        "natural_hf": False,        # >400 Hz: match speakers smoothly, keep natural treble
+        "natural_hf": False,        # >600 Hz: bounded (-3/+2 dB) smooth natural treble balance
         "n_filters": 12,
     },
     # changes by hand on top of the measured values: {"gain": dB, "delay_ms": ms, "invert":

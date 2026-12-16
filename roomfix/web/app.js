@@ -251,6 +251,81 @@ function bindSetup() {
 
 // ---------- target controls ----------
 const SLIDERS = { tilt: " dB/oct", bass_boost: " dB", bass_freq: " Hz", max_boost: " dB", max_cut: " dB", n_filters: "" };
+const TARGET_PRESETS = { "0,0": "Flat", "-0.5,0": "Slight downward tilt", "-0.8,3": "Balanced", "-1,6": "Warm" };
+
+function analyzeTarget(t) {
+  const valid = (t.points || [])
+    .filter((p) => Array.isArray(p) && p.length >= 2 && Number(p[0]) > 0 && Number.isFinite(Number(p[1])))
+    .map((p) => [Number(p[0]), Number(p[1])])
+    .sort((a, b) => a[0] - b[0]);
+  const pf = [], pg = [];
+  for (const [fq, g] of valid) {
+    if (pf.length && Math.abs(fq - pf[pf.length - 1]) <= 1e-12) pg[pg.length - 1].push(g);
+    else { pf.push(fq); pg.push([g]); }
+  }
+  const vals = pg.map((arr) => arr.reduce((a, b) => a + b, 0) / arr.length);
+  const hasCustom = pf.length >= 2;
+  const interpLog = (fq) => {
+    if (!hasCustom) return 0;
+    const lx = Math.log(fq);
+    if (lx <= Math.log(pf[0])) return vals[0];
+    if (lx >= Math.log(pf[pf.length - 1])) return vals[vals.length - 1];
+    let i = 0;
+    while (i < pf.length - 2 && Math.log(pf[i + 1]) < lx) i++;
+    const x0 = Math.log(pf[i]), x1 = Math.log(pf[i + 1]);
+    return vals[i] + ((lx - x0) / (x1 - x0)) * (vals[i + 1] - vals[i]);
+  };
+  let hasCustomHf = false;
+  if (hasCustom) {
+    const probes = [600.01, 20000, ...pf.filter((fq) => fq > 600)];
+    hasCustomHf = probes.some((fq) => Math.abs(interpLog(fq)) > 1e-6);
+  }
+  const natReq = !!t.natural_hf;
+  return {
+    count: valid.length,
+    hasCustom,
+    hasCustomHf,
+    natReq,
+    natActive: natReq && !hasCustomHf,
+    natBypassed: natReq && hasCustomHf,
+  };
+}
+
+function renderTargetStatus() {
+  const t = cfg.target;
+  const info = analyzeTarget(t);
+  const key = `${t.tilt},${t.bass_boost}`;
+  const presetName = TARGET_PRESETS[key];
+  const tiltStr = `${t.tilt >= 0 ? "+" : ""}${t.tilt} dB/oct`;
+  const bassStr = `${t.bass_boost >= 0 ? "+" : ""}${t.bass_boost} dB` + (t.bass_boost ? ` below ${t.bass_freq} Hz` : "");
+  const baseLabel = presetName ? `${presetName} (tilt ${tiltStr}, bass ${bassStr})` : `Tilt ${tiltStr}, bass ${bassStr}`;
+  let text = "";
+  if (info.natBypassed) {
+    text = `Active target: ${baseLabel} + Custom curve (${info.count} points). Natural Treble is bypassed while custom points modify frequencies above 600 Hz — clear custom points to use Natural Treble.`;
+  } else if (info.natActive && info.hasCustom) {
+    text = `Active target: ${baseLabel} + Custom curve (${info.count} points, ≤600 Hz) + Bounded Natural Treble (>600 Hz, −3/+2 dB cap).`;
+  } else if (info.natActive) {
+    text = `Active target: ${baseLabel} + Bounded Natural Treble (>600 Hz, −3/+2 dB cap).`;
+  } else if (info.hasCustom) {
+    text = `Active target: ${baseLabel} + Custom curve (${info.count} points).`;
+  } else if (t.tilt || t.bass_boost) {
+    text = `Active target: ${baseLabel}. Tilt and bass shelf remain active with Natural Treble off and no custom curve.`;
+  } else {
+    text = "Active target: Flat (0 dB/oct, bass +0 dB). Natural Treble is off and no custom curve is set.";
+  }
+  if (info.count === 1) text += " (1 custom point entered — enter at least 2 distinct frequencies to take effect.)";
+  const box = $("#target-active");
+  box.textContent = text;
+  box.className = "target-status" + (info.natBypassed ? " warn" : "");
+  const badge = $("#points-badge");
+  if (info.natBypassed) badge.textContent = `(${info.count} points active — overrides Natural Treble)`;
+  else if (info.hasCustom) badge.textContent = `(${info.count} points active)`;
+  else if (info.count === 1) badge.textContent = "(1 point — needs at least 2)";
+  else badge.textContent = "(empty)";
+  badge.className = info.natBypassed ? "bad" : "muted";
+  $("#points-clear").disabled = !(t.points && t.points.length) && !$("#points").value.trim();
+  $("#preset").value = !info.hasCustom && [...$("#preset").options].some((o) => o.value === key) ? key : "";
+}
 
 function renderTarget() {
   const t = cfg.target;
@@ -258,8 +333,7 @@ function renderTarget() {
   $("#f_min").value = t.f_min || ""; $("#f_max").value = t.f_max || "";
   $("#natural_hf").checked = !!t.natural_hf;
   $("#points").value = (t.points || []).map((p) => p.join(" ")).join("\n");
-  const key = `${t.tilt},${t.bass_boost}`;
-  $("#preset").value = [...$("#preset").options].some((o) => o.value === key) ? key : "";
+  renderTargetStatus();
 }
 
 function parsePoints(text) {
@@ -270,13 +344,20 @@ function parsePoints(text) {
 function bindTarget() {
   for (const id of Object.keys(SLIDERS)) $("#" + id).oninput = (e) => { cfg.target[id] = +e.target.value; renderTarget(); save(); };
   for (const id of ["f_min", "f_max"]) $("#" + id).onchange = (e) => { cfg.target[id] = +e.target.value || null; save(); };
-  $("#natural_hf").onchange = (e) => { cfg.target.natural_hf = e.target.checked; save(); };
+  $("#natural_hf").onchange = (e) => { cfg.target.natural_hf = e.target.checked; renderTargetStatus(); save(); };
   $("#preset").onchange = (e) => {
     if (!e.target.value) return;
     [cfg.target.tilt, cfg.target.bass_boost] = e.target.value.split(",").map(Number);
     renderTarget(); save();
   };
-  $("#points").onchange = (e) => { cfg.target.points = parsePoints(e.target.value); save(); };
+  $("#points").oninput = (e) => { cfg.target.points = parsePoints(e.target.value); renderTargetStatus(); save(); };
+  $("#points").onchange = (e) => { cfg.target.points = parsePoints(e.target.value); renderTarget(); save(); };
+  $("#points-clear").onclick = async () => {
+    cfg.target.points = [];
+    renderTarget();
+    unsaved = true;
+    try { await flushSettings(); } catch (e) { $("#errors").replaceChildren(el("li", { textContent: e.message })); }
+  };
   $("#points-file-btn").onclick = () => $("#points-file").click();
   $("#points-file").onchange = async (e) => {
     if (!e.target.files[0]) return;

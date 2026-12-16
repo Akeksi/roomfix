@@ -29,6 +29,28 @@ from .measure import PRE, protect_response
 NFFT = 1 << 16
 GRID = dsp.log_grid(20.0, 20000.0, 24)
 
+# Bounded Natural Treble defaults (0.75-oct Gaussian FWHM, anchored 300-600 Hz,
+# log-frequency smoothstep blend 600-1200 Hz, C2 asymmetric tanh bounds [-3, +2] dB).
+NATURAL_HF_SMOOTH_OCT = 0.75
+NATURAL_HF_ANCHOR_HZ = (300.0, 600.0)
+NATURAL_HF_BLEND_HZ = (600.0, 1200.0)
+NATURAL_HF_NEG_CAP_DB = 3.0
+NATURAL_HF_POS_CAP_DB = 2.0
+HF_BOOST_TAPER_START_HZ = 6000.0
+HF_BOOST_TAPER_MID_HZ = 10000.0
+HF_BOOST_TAPER_END_HZ = 18000.0
+HF_BOOST_MID_CAP_DB = 2.0
+
+
+def _gaussian_log_matrix(grid, fwhm_oct):
+    lg = np.log2(grid)
+    sigma = float(fwhm_oct) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+    w = np.exp(-0.5 * ((lg[:, None] - lg[None, :]) / sigma) ** 2)
+    return w / np.maximum(w.sum(axis=1, keepdims=True), 1e-30)
+
+
+_NAT_SMOOTH = _gaussian_log_matrix(GRID, NATURAL_HF_SMOOTH_OCT)
+
 
 # ---- processing chain ----------------------------------------------------
 def crossover_filters(cfg, wi, sub_fc=None):
@@ -68,15 +90,163 @@ def way_response(way, fs, f):
 
 
 # ---- target --------------------------------------------------------------
-def target_curve(f, t):
-    """Target shape in dB (0 dB at 1 kHz before custom points)."""
-    curve = t["tilt"] * np.log2(f / 1000.0)
-    curve = curve + t["bass_boost"] / (1 + (f / max(t["bass_freq"], 1.0)) ** 2)
-    pts = sorted(p for p in t.get("points") or [] if p[0] > 0)
-    if len(pts) >= 2:
-        pf, pg = np.array(pts).T
-        curve = curve + np.interp(np.log(f), np.log(pf), pg)
+def _smoothstep(u):
+    u = np.clip(u, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _soft_bound(deviation_db, neg_cap=NATURAL_HF_NEG_CAP_DB, pos_cap=NATURAL_HF_POS_CAP_DB):
+    """Smooth C2 asymmetric saturation into (-neg_cap, +pos_cap) without sharp corners."""
+    dev = np.asarray(deviation_db, dtype=float)
+    pos = pos_cap * np.tanh(dev / pos_cap) if pos_cap > 0 else np.zeros_like(dev)
+    neg = neg_cap * np.tanh(dev / neg_cap) if neg_cap > 0 else np.zeros_like(dev)
+    return np.where(dev >= 0.0, pos, neg)
+
+
+def base_target_curve(f, t):
+    """Configured tilt + bass shelf in dB (0 dB at 1 kHz before bass shelf)."""
+    curve = float(t["tilt"]) * np.log2(f / 1000.0)
+    curve = curve + float(t["bass_boost"]) / (1 + (f / max(float(t["bass_freq"]), 1.0)) ** 2)
     return curve
+
+
+def _valid_custom_points(t):
+    pts = []
+    for p in t.get("points") or []:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            try:
+                fq, g = float(p[0]), float(p[1])
+            except (TypeError, ValueError):
+                continue
+            if fq > 0 and math.isfinite(fq) and math.isfinite(g):
+                pts.append((fq, g))
+    pts.sort()
+    return pts
+
+
+def custom_points_curve(f, t):
+    """Interpolated custom target points offset in dB (zeros if fewer than 2 distinct frequencies)."""
+    pts = _valid_custom_points(t)
+    if len(pts) < 2:
+        return np.zeros_like(f, dtype=float)
+    pf, pg = [], []
+    for fq, g in pts:
+        if pf and abs(fq - pf[-1]) <= 1e-12:
+            pg[-1].append(g)
+        else:
+            pf.append(fq)
+            pg.append([g])
+    if len(pf) < 2:
+        return np.zeros_like(f, dtype=float)
+    return np.interp(np.log(f), np.log(np.array(pf, dtype=float)), np.array([float(np.mean(g)) for g in pg]))
+
+
+def target_curve(f, t):
+    """Target shape in dB (0 dB at 1 kHz before bass shelf and custom points)."""
+    return base_target_curve(f, t) + custom_points_curve(f, t)
+
+
+def target_state(t, grid=GRID):
+    """Inspect target settings and resolve explicit precedence between tilt/bass, custom points,
+    and Natural Treble.
+
+    Explicit custom points that modify frequencies above the Natural Treble blend start (600 Hz)
+    take precedence over automatic Natural Treble rather than being silently discarded or
+    unexpectedly compounded. Bass-only custom points (0 dB above 600 Hz) coexist cleanly with
+    Natural Treble.
+    """
+    tilt = float(t.get("tilt", 0.0))
+    bass_boost = float(t.get("bass_boost", 0.0))
+    bass_freq = float(t.get("bass_freq", 100.0))
+    pts = _valid_custom_points(t)
+    distinct = len({round(fq, 9) for fq, _ in pts})
+    has_custom = distinct >= 2
+    custom_db = custom_points_curve(grid, t) if has_custom else np.zeros(len(grid), dtype=float)
+    has_custom_hf = has_custom and bool(np.any(np.abs(custom_db[grid > NATURAL_HF_BLEND_HZ[0]]) > 1e-6))
+    nat_req = bool(t.get("natural_hf"))
+    nat_active = nat_req and not has_custom_hf
+    nat_bypassed = nat_req and has_custom_hf
+    return {
+        "tilt": tilt,
+        "bass_boost": bass_boost,
+        "bass_freq": bass_freq,
+        "custom_points_count": len(pts),
+        "custom_points_active": has_custom,
+        "custom_hf_active": has_custom_hf,
+        "natural_hf_requested": nat_req,
+        "natural_hf_active": nat_active,
+        "natural_hf_bypassed": nat_bypassed,
+        "natural_hf_bounds_db": [-NATURAL_HF_NEG_CAP_DB, NATURAL_HF_POS_CAP_DB],
+        "natural_hf_blend_hz": list(NATURAL_HF_BLEND_HZ),
+    }
+
+
+def _calibration_confidence(cal, grid=GRID):
+    """1.0 within calibration frequency limits; fades smoothly above cal upper limit if < 20 kHz."""
+    if cal is None:
+        return np.ones(len(grid), dtype=float)
+    cf = np.asarray(cal[0], dtype=float)
+    if not len(cf):
+        return np.ones(len(grid), dtype=float)
+    f_cal_max = float(cf[-1])
+    if f_cal_max >= float(grid[-1]) or f_cal_max < 2000.0:
+        return np.ones(len(grid), dtype=float)
+    return 1.0 - _smoothstep(np.log2(np.maximum(grid, 1.0) / f_cal_max) / 0.25)
+
+
+def _tail_noise_window(ir):
+    """Quiet tail window (60-85% of IR) for spectral HF noise-floor estimation, or None if unusable."""
+    ir = np.asarray(ir, dtype=float)
+    n = len(ir)
+    t_lo, t_hi = int(0.60 * n), int(0.85 * n)
+    if t_hi <= t_lo + 16:
+        return None, 1.0
+    peak = float(np.max(np.abs(ir)))
+    if peak <= 0.0 or float(np.max(np.abs(ir[t_lo:t_hi]))) >= 0.5 * peak:
+        return None, 1.0
+    wn = np.zeros(n, dtype=float)
+    wn[t_lo:t_hi] = np.hanning(t_hi - t_lo)
+    scale = max(float(np.sum(wn ** 2)) / n, 1e-12)
+    return wn, scale
+
+
+def _snr_confidence(snr_db, grid=GRID):
+    """Confidence in [0, 1] above 1 kHz: 1.0 when 1/3-oct SNR >= 20 dB, fading to 0.0 by 10 dB."""
+    return np.where(grid >= 1000.0, _smoothstep((np.asarray(snr_db, dtype=float) - 10.0) / 10.0), 1.0)
+
+
+def _hf_boost_ceiling(grid, max_boost):
+    """Smooth upper-treble positive boost limit: full max_boost <= 6 kHz, tapering to <= 2 dB at
+    10 kHz and 0 dB by 18 kHz to avoid amplifying HF comb filtering, rolloff, or mic-angle error."""
+    mb = float(max_boost)
+    mid_cap = min(mb, HF_BOOST_MID_CAP_DB)
+    u1 = _smoothstep(np.log2(np.maximum(grid, 1.0) / HF_BOOST_TAPER_START_HZ)
+                     / np.log2(HF_BOOST_TAPER_MID_HZ / HF_BOOST_TAPER_START_HZ))
+    u2 = _smoothstep(np.log2(np.maximum(grid, 1.0) / HF_BOOST_TAPER_MID_HZ)
+                     / np.log2(HF_BOOST_TAPER_END_HZ / HF_BOOST_TAPER_MID_HZ))
+    return np.where(grid <= HF_BOOST_TAPER_START_HZ, mb,
+                    np.where(grid <= HF_BOOST_TAPER_MID_HZ, mb + (mid_cap - mb) * u1, mid_cap * (1.0 - u2)))
+
+
+def bounded_natural_treble(base_db, nat_db, grid=GRID, neg_cap=None,
+                           pos_cap=None, anchor_hz=NATURAL_HF_ANCHOR_HZ,
+                           blend_hz=NATURAL_HF_BLEND_HZ, confidence=None):
+    """Compute bounded Natural Treble target from `base_db` and 0.75-oct smoothed `nat_db`.
+
+    Anchors `nat_db` to `base_db` across `anchor_hz` (300-600 Hz), bounds the deviation smoothly
+    into (-neg_cap, +pos_cap), optionally scales by HF confidence (SNR / calibration limits),
+    and blends over `blend_hz` (600-1200 Hz) with a log-frequency smoothstep.
+    """
+    neg_cap = NATURAL_HF_NEG_CAP_DB if neg_cap is None else float(neg_cap)
+    pos_cap = NATURAL_HF_POS_CAP_DB if pos_cap is None else float(pos_cap)
+    anchor = (grid >= anchor_hz[0]) & (grid <= anchor_hz[1])
+    raw_dev = (nat_db - base_db) - float(np.mean((nat_db - base_db)[anchor]))
+    bounded = _soft_bound(raw_dev, neg_cap=neg_cap, pos_cap=pos_cap)
+    if confidence is not None:
+        bounded = bounded * np.clip(confidence, 0.0, 1.0)
+    u = np.log2(np.maximum(grid, 1.0) / blend_hz[0]) / np.log2(blend_hz[1] / blend_hz[0])
+    blend = _smoothstep(u)
+    return base_db + bounded * blend, raw_dev, bounded * blend
 
 
 # ---- EQ fitting ----------------------------------------------------------
@@ -218,6 +388,7 @@ def _smooth_db(f, power, octaves):
 
 
 FINE = np.interp(np.log(GRID), np.log([100.0, 1000.0]), [1 / 12, 1 / 3])  # smoothing width, octaves
+COARSE = np.interp(np.log(GRID), np.log([4000.0, 10000.0]), [0.5, 0.85])  # dip-gating width, octaves
 
 
 # ---- changes by hand -------------------------------------------------------
@@ -251,7 +422,9 @@ def design(cfg, meas, cal=None, verify_irs=None):
     f = np.fft.rfftfreq(NFFT, 1 / fs)
     f[0] = 1e-3
     mic = dsp.calibration_gain(cal, f)
+    cal_conf = _calibration_confidence(cal, GRID)
     tgt = cfg["target"]
+    tgt_info = target_state(tgt, GRID)
     shape = target_curve(GRID, tgt)
     spk_adj, way_adj, sub_adj = changes(cfg, len(cfg["speakers"]), n_ways)
 
@@ -303,8 +476,26 @@ def design(cfg, meas, cal=None, verify_irs=None):
         total = [sum(resp[wi][p] * chain[wi] for wi in range(n_ways)) for p in range(n_pos)]
         power = np.mean([np.abs(t) ** 2 for t in total], axis=0)
 
+        # Estimate combined speaker HF noise floor from the quiet IR tail (60-85%)
+        noise_terms = []
+        for p_idx, p in enumerate(use_pos):
+            acc = np.zeros(len(f), complex)
+            valid_tail = True
+            for wi, k in enumerate(keys):
+                ir_p = meas["irs"][k][p]
+                wn, scale = _tail_noise_window(ir_p)
+                if wn is None:
+                    valid_tail = False
+                    break
+                acc = acc + raw(k, wi, np.asarray(ir_p, dtype=float) * wn) * (chain[wi] / math.sqrt(scale))
+            if valid_tail:
+                noise_terms.append(acc)
+        noise_power = np.mean([np.abs(nt) ** 2 for nt in noise_terms], axis=0) if noise_terms else None
+
         fine, third = _smooth_db(f, power, FINE), _smooth_db(f, power, 1 / 3)
-        coarse = _smooth_db(f, power, 1 / 2)
+        coarse = _smooth_db(f, power, COARSE)
+        snr_db = (third - _smooth_db(f, noise_power, 1 / 3)) if noise_power is not None else np.full(len(GRID), 60.0)
+        hf_conf = _snr_confidence(snr_db, GRID) * cal_conf
         # usable range of the speaker: where the octave-smoothed level is within 6 dB of the midband
         wide = _smooth_db(f, power, 1.0)
         ok = np.where(wide > np.median(third[(GRID >= 200) & (GRID <= 5000)]) - 6)[0]
@@ -361,6 +552,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             fine_m = _smooth_db(f, np.mean([np.abs(t) ** 2 for t in total_m], axis=0), FINE)
         work.append(dict(fine=fine, coarse=coarse, f_lo=float(f_lo), f_hi=float(f_hi), offset=offset,
                          arrival=arrival, drv_db=drv_db, xo=xo, gains=gains,
+                         power=power, noise_power=noise_power, hf_conf=hf_conf,
                          total=total, total_m=total_m, fine_m=fine_m, woofer_pre_hp=woofer_pre_hp,
                          upper_ways=upper_ways, woofer_pre_hp_m=woofer_pre_hp_m, upper_ways_m=upper_ways_m))
         speakers.append({
@@ -370,14 +562,44 @@ def design(cfg, meas, cal=None, verify_irs=None):
                       "invert": inverts[wi], "delay": int(delays[wi])} for wi in range(n_ways)],
         })
 
-    if tgt.get("natural_hf") and work:
-        avg_power = np.mean([np.mean([np.abs(t) ** 2 for t in w["total"]], axis=0) for w in work], axis=0)
-        nat_db = _smooth_db(f, avg_power, 0.75)
-        anchor = (GRID >= 300) & (GRID <= 600)
-        delta = nat_db - shape
-        delta = delta - float(np.mean(delta[anchor]))
-        blend = np.clip(np.log2(GRID / 400.0), 0.0, 1.0)
-        shape = shape + delta * blend
+    if tgt_info["natural_hf_bypassed"]:
+        notes.append(
+            "Natural Treble is bypassed because custom target curve points modify frequencies above "
+            f"{NATURAL_HF_BLEND_HZ[0]:.0f} Hz. Clear the custom curve to use Natural Treble, or turn off "
+            "Natural Treble to use only the custom curve."
+        )
+    elif tgt_info["natural_hf_active"] and work:
+        anchor = (GRID >= NATURAL_HF_ANCHOR_HZ[0]) & (GRID <= NATURAL_HF_ANCHOR_HZ[1])
+        # Normalize each speaker to its 300-600 Hz anchor power before averaging so L/R level
+        # asymmetry cannot bias the shared treble target toward the louder channel.
+        norm_powers, norm_noises = [], []
+        for w in work:
+            ref_db = float(np.mean(_smooth_db(f, w["power"], 1 / 3)[anchor]))
+            ref_lin = max(10.0 ** (ref_db / 10.0), 1e-20)
+            norm_powers.append(w["power"] / ref_lin)
+            if w["noise_power"] is not None:
+                norm_noises.append(w["noise_power"] / ref_lin)
+        avg_power = np.mean(norm_powers, axis=0)
+        p_grid = np.maximum(dsp.smooth(f, avg_power, GRID, 1 / 24), 1e-20)
+        nat_db = 10.0 * np.log10(np.maximum(_NAT_SMOOTH @ p_grid, 1e-20))
+        if len(norm_noises) == len(work):
+            avg_noise = np.mean(norm_noises, axis=0)
+            nat_snr_db = _smooth_db(f, avg_power, 1 / 3) - _smooth_db(f, avg_noise, 1 / 3)
+            nat_conf = _snr_confidence(nat_snr_db, GRID) * cal_conf
+        else:
+            nat_conf = cal_conf
+        shape, raw_dev, applied_dev = bounded_natural_treble(
+            shape, nat_db, GRID, confidence=nat_conf,
+        )
+        hi_mask = GRID >= NATURAL_HF_BLEND_HZ[0]
+        tgt_info["natural_hf_raw_range_db"] = [
+            round(float(np.min(raw_dev[hi_mask])), 2),
+            round(float(np.max(raw_dev[hi_mask])), 2),
+        ]
+        tgt_info["natural_hf_applied_range_db"] = [
+            round(float(np.min(applied_dev[hi_mask])), 2),
+            round(float(np.max(applied_dev[hi_mask])), 2),
+        ]
         for w in work:
             sel = (GRID >= max(2 * w["f_lo"], 200)) & (GRID <= min(w["f_hi"] / 2, 6000))
             if not sel.any():
@@ -463,7 +685,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             term = [h * h_lp * 10 ** (gain / 20) * (-1 if flip else 1) * np.exp(-2j * np.pi * f * rel / fs) for h in hs]
             power = np.mean([np.abs(t + b) ** 2 for t, b in zip(w["total"], term)], axis=0)
             w["bass"] = {"speaker": w["fine"], "sub": _smooth_db(f, np.mean([np.abs(b) ** 2 for b in term], axis=0), FINE)}
-            w["fine"], w["coarse"] = _smooth_db(f, power, FINE), _smooth_db(f, power, 1 / 2)
+            w["fine"], w["coarse"] = _smooth_db(f, power, FINE), _smooth_db(f, power, COARSE)
             # with the changes by hand. (A speaker's own level also sets what it sends to the
             # subwoofer; its polarity and delay do not.)
             rel_m = rel + ms(sub_adj[1]) - ms(spk_adj[si][1])
@@ -478,6 +700,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             ok = np.where(wide > np.median(third[(GRID >= 200) & (GRID <= 5000)]) - 6)[0]
             w["f_lo"] = float(tgt["f_min"] or max(GRID[ok[0]] if len(ok) else GRID[0], floor))
 
+    hf_boost_cap = _hf_boost_ceiling(GRID, tgt["max_boost"])
     curves, eq_peak = [], 0.0
     for spk, w in zip(speakers, work):
         for way in spk["ways"]:
@@ -487,10 +710,13 @@ def design(cfg, meas, cal=None, verify_irs=None):
         # cut peaks precisely, but fill only broad dips (narrow dips are cancellations)
         wanted = np.where(want_fine < 0, want_fine, np.clip(np.minimum(want_fine, want_coarse), 0, None))
         wanted = np.clip(wanted, -tgt["max_cut"], tgt["max_boost"])
+        # avoid aggressively boosting >6-10 kHz dips, low-SNR regions, or uncalibrated HF tails
+        wanted = np.where(wanted > 0, np.minimum(wanted, hf_boost_cap) * w["hf_conf"], wanted)
         # fade the correction out towards the limits of the speaker; boosts fade over a
-        # full octave at the bottom so the EQ never pushes a woofer below its range
+        # full octave at both ends so EQ never pushes a driver past its rolloff
         up, down = np.log2(GRID / w["f_lo"]), np.log2(w["f_hi"] / GRID)
-        edge = np.clip(np.minimum(np.where(wanted > 0, up, up * 2), down * 2) + 0.01, 0, 1)
+        edge = np.clip(np.minimum(np.where(wanted > 0, up, up * 2),
+                                  np.where(wanted > 0, down, down * 2)) + 0.01, 0, 1)
         spk["eq"] = fit_peq(GRID, wanted * edge, fs, int(tgt["n_filters"]), w["f_lo"], w["f_hi"],
                             tgt["max_boost"], tgt["max_cut"])
         w["eq_db"] = dsp.db(dsp.response(spk["eq"], fs, GRID))
@@ -573,7 +799,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
     ]
     result = {"fs": fs, "speakers": speakers, "sub": sub, "sub_analysis": sub_analysis,
               "quality": {k: v for k, v in quality.items() if k != "valid_indices"},
-              "curves": curves, "freq": GRID, "target": shape,
+              "curves": curves, "freq": GRID, "target": shape, "target_info": tgt_info,
               "dual_output_timing": meas.get("dual_output_timing", []),
               "headroom": round(headroom, 1), "warnings": meas.get("warnings", []) + notes,
               "auto": auto, "shift": shift, "changes": count_changes(cfg),

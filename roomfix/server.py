@@ -279,12 +279,16 @@ class App:
     def summary(self):
         """A line about what shapes the correction, for the list of saved corrections."""
         c, t = self.cfg, self.cfg["target"]
-        name = TARGETS.get((float(t["tilt"]), float(t["bass_boost"])))
+        info = design.target_state(t)
+        name = TARGETS.get((info["tilt"], info["bass_boost"]))
         parts = [(name + ": " if name else "") + f"tilt {t['tilt']:+g} dB/oct, bass {t['bass_boost']:+g} dB"]
-        if t.get("points"):
-            parts.append("own curve")
-        if t.get("natural_hf"):
-            parts.append("natural treble")
+        if info["custom_points_active"]:
+            if info["natural_hf_bypassed"]:
+                parts.append(f"own curve ({info['custom_points_count']} pts, overrides natural treble)")
+            else:
+                parts.append(f"own curve ({info['custom_points_count']} pts)")
+        if info["natural_hf_active"]:
+            parts.append("bounded natural treble")
         if t.get("f_min") or t.get("f_max"):
             parts.append(f"corrects {t.get('f_min') or 'auto'} to {t.get('f_max') or 'auto'} Hz")
         if len(c["ways"]) > 1:
