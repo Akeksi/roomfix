@@ -157,10 +157,10 @@ def _empty_reference(warning):
 def analyze_timing_reference(rec_head, probe, fs):
     """Evaluate matched-filter arrival and confidence of a timing chirp.
 
-    Prefers the earliest distinct direct arrival (within 20 ms before the global
-    envelope maximum) when it exceeds both 35% of the strongest reflection peak and
-    20 dB above the noise floor, preventing late room reflections from shifting the
-    impulse timeline or masquerading as direct sound.
+    Prefers the earliest distinct direct arrival (outside the +-1.2 ms primary region and
+    within 20 ms before the global envelope maximum) when it exceeds both 35% of the
+    strongest reflection peak and 20 dB above the noise floor, preventing late room
+    reflections from shifting the impulse timeline or masquerading as direct sound.
 
     Competing arrivals are genuine local maxima of the unmasked correlation envelope that are
     resolved from the selected arrival (separated by at least the chirp's autocorrelation
@@ -188,20 +188,24 @@ def analyze_timing_reference(rec_head, probe, fs):
     span = int(round(REF_SEARCH_S * fs))
     excl = max(1, int(round(REF_PRIMARY_S * fs)))
 
-    # Search before the global maximum for a genuine earlier direct wavefront
+    # Search before the global maximum for a genuine earlier direct wavefront: a local maximum
+    # more than `excl` samples (outside the primary region, as the competing-arrival analysis
+    # below counts it) and at most `span` samples earlier. find_peaks never reports the first or
+    # last sample of what it is given, so the slice keeps one neighbour beyond each end of that
+    # range; without it an arrival exactly excl + 1 samples earlier could never be selected.
     k = k_max
     switched_to_direct = False
     lo_pre = max(0, k_max - span)
     if peak_snr_db >= 18.0 and k_max > excl + lo_pre:
-        pre = env[lo_pre:k_max - excl]
-        if len(pre):
-            cands = signal.find_peaks(pre, height=max(0.35 * peak_max, 10.0 * med), distance=excl)[0]
-            for c in cands:
-                cand = lo_pre + int(c)
-                if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
-                    k = cand
-                    switched_to_direct = True
-                    break
+        a = max(0, lo_pre - 1)
+        cands = signal.find_peaks(env[a:k_max - excl + 1], height=max(0.35 * peak_max, 10.0 * med),
+                                  distance=excl)[0] + a
+        for cand in cands[(cands >= lo_pre) & (cands < k_max - excl)]:
+            cand = int(cand)
+            if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
+                k = cand
+                switched_to_direct = True
+                break
 
     selected_peak = float(env[k])
     snr_db = float(dsp.db(selected_peak / med))

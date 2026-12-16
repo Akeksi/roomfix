@@ -107,21 +107,77 @@ def test_real_local_maximum_first_sample_outside_boundary_is_detected(fs):
     excl = max(1, int(round(0.0012 * fs)))
     first_out = (excl + 1) / fs  # 59 samples (1.229 ms) at 48 kHz
 
+    # An earlier one is outside the primary region for the selection too: it is the direct arrival
     early = _analyze(fs, [(0.0, 1.0), (-first_out, 0.8)])
-    assert early["classification"] == "competing_earlier"
-    assert early["confident"] is False
-    assert early["early_peak_ms"] == pytest.approx(first_out * 1000.0, abs=0.03)
-    assert "competing earlier arrival" in early["warning"]
+    assert early["classification"] == "direct_selected" and early["selected_direct"] is True
+    assert _selected_ms(early, fs) == pytest.approx(-first_out * 1000.0, abs=0.03)
     assert early["masked_max"]["local_max"] is True
-    cand = early["candidates"][0]
+    cand = early["candidates"][0]  # the stronger, later arrival, seen from the selected one
+    assert cand["sample"] - early["primary_sample"] == excl + 1
     assert cand["inside_primary"] is False and cand["near_boundary"] is True
     assert cand["prominence"] > 0.3
-    assert abs(_selected_ms(early, fs)) < 0.02  # selection unchanged: stays on the stronger one
+    assert f"{first_out * 1000.0:.1f} ms later" in early["warning"]
 
     late = _analyze(fs, [(0.0, 1.0), (first_out, 0.9)])
     assert late["classification"] == "competing_later"
     assert late["late_reflection_ms"] == pytest.approx(first_out * 1000.0, abs=0.03)
     assert "strong competing reflection" in late["warning"]
+
+
+@pytest.mark.parametrize("amp", (0.75, 0.95))
+@pytest.mark.parametrize("kind", ("1way", "2way"))
+@pytest.mark.parametrize("fs", RATES)
+def test_selection_and_diagnostics_share_the_primary_region_edge(fs, kind, amp):
+    """The earlier-direct selection used to miss a local maximum exactly excl + 1 samples
+    earlier (find_peaks never reports the last sample of the slice it is given), while the
+    competing-arrival analysis counted that maximum as outside the primary region. The edge is
+    now the same for both at every sample rate: a resolved earlier arrival is either inside
+    the primary region, or outside it and preferred as the direct one."""
+    probe = _probe(fs, kind)
+    excl = max(1, int(round(0.0012 * fs)))
+    for off in range(-2, 4):
+        d = excl + off
+        info = _analyze(fs, [(0.0, 1.0), (-d / fs, amp)], probe=probe)
+        assert info["classification"] != "competing_earlier", (off, info["reason"])
+        if info["selected_direct"]:
+            assert info["classification"] == "direct_selected"
+            later = info["candidates"][0]
+            assert later["sample"] - info["primary_sample"] > excl and later["inside_primary"] is False
+            # overlapping lobes may pull the two envelope peaks one sample apart
+            assert _selected_ms(info, fs) == pytest.approx(-d * 1000.0 / fs, abs=1500.0 / fs)
+        else:
+            assert info["classification"] in ("nearby_reflection", "near_equal_nearby")
+            assert info["candidates"][0]["inside_primary"] is True
+            assert abs(_selected_ms(info, fs)) < 0.05
+        if off >= 1:
+            assert info["selected_direct"] is True, off
+        if off <= 0 and kind == "1way":
+            assert info["selected_direct"] is False, off
+
+
+@pytest.mark.parametrize("fs", RATES)
+def test_selection_reaches_the_far_end_of_its_search(fs):
+    """The same slice edge hid an earlier arrival exactly 20 ms (the search span) before the
+    strongest one: the analysis reported it as competing, but the selection could not take it."""
+    span = int(round(0.020 * fs))
+    info = _analyze(fs, [(0.0, 1.0), (-span / fs, 0.75)])
+    assert info["classification"] == "direct_selected"
+    assert _selected_ms(info, fs) == pytest.approx(-span * 1000.0 / fs, abs=0.03)
+    beyond = _analyze(fs, [(0.0, 1.0), (-(span + 1) / fs, 0.75)])
+    assert beyond["selected_direct"] is False and abs(_selected_ms(beyond, fs)) < 0.05
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_competing_earlier_arrival_the_selection_turns_down(seed):
+    """An earlier arrival the selection does not take (here: too close to the noise floor for
+    its 10x median-envelope limit) is still reported as competing."""
+    fs = 48000
+    info = _analyze(fs, [(0.0, 1.0), (-2.0e-3, 0.8)], noise=4.0, seed=seed)
+    assert 18.0 <= info["snr_db"] < 23.0
+    assert info["selected_direct"] is False and abs(_selected_ms(info, fs)) < 0.05
+    assert info["classification"] == "competing_earlier" and info["confident"] is False
+    assert info["early_peak_ms"] == pytest.approx(2.0, abs=0.05)
+    assert "competing earlier arrival (2.0 ms earlier" in info["warning"]
 
 
 # Delay (ms, negative = earlier), amplitude -> expected classification and selected arrival (ms)
@@ -135,9 +191,9 @@ REFLECTIONS = [
     (+1.15, 0.95, "near_equal_nearby", 0.0),
     (-1.15, 0.95, "near_equal_nearby", 0.0),
     (+1.23, 0.75, "clean", 0.0),
-    (-1.23, 0.75, "competing_earlier", 0.0),
+    (-1.23, 0.75, "direct_selected", -1.23),
     (+1.23, 0.95, "competing_later", 0.0),
-    (-1.23, 0.95, "competing_earlier", 0.0),
+    (-1.23, 0.95, "direct_selected", -1.23),
     (+1.50, 0.75, "clean", 0.0),
     (-1.50, 0.75, "direct_selected", -1.50),
     (+1.50, 0.95, "competing_later", 0.0),
@@ -430,13 +486,27 @@ def test_clean_references_consolidate_to_nothing():
 
 
 def test_competing_arrivals_consolidate_with_ratio_range():
+    # Earlier arrivals the selection turns down near the noise floor (see above)
+    fs = 48000
+    entries = [(name, _capture_ref(fs, [(0.0, 1.0), (-2.0e-3, amp)], noise=4.0, seed=seed))
+               for name, amp, seed in (("Left", 0.80, 0), ("Right", 0.85, 1))]
+    assert [tr["classification"] for _, tr in entries] == ["competing_earlier"] * 2
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["warning"].count("competing earlier arrival") == 1
+    assert re.search(r"competing earlier arrival \(\d\.\d\d(–\d\.\d\d)? ms earlier, \d+(–\d+)?% of peak\) "
+                     r"in Left and Right", out["warning"])
+    assert "recorded before 0.4.9" not in out["warning"]
+    assert out["consistent"] is True
+
+
+def test_direct_selected_references_consolidate():
     fs = 48000
     entries = [(name, _capture_ref(fs, [(0.0, 1.0), (-59 / fs, amp)]))
                for name, amp in (("Left", 0.80), ("Right", 0.85))]
     out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
-    assert out["warning"].count("competing earlier arrival") == 1
-    assert "1.23 ms earlier" in out["warning"] and "Left and Right" in out["warning"]
-    assert "recorded before 0.4.9" not in out["warning"]
+    assert out["warning"].count("locked onto an earlier direct arrival") == 1
+    assert "in Left and Right (a reflection 1.23 ms later" in out["warning"]
+    assert out["consistent"] is True
 
 
 def test_legacy_9_8_ms_reports_consolidate_and_keep_their_warning():
