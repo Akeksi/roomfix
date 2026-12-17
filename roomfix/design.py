@@ -152,8 +152,8 @@ def target_state(t, grid=GRID):
 
     Explicit custom points that modify frequencies above the Natural Treble blend start (600 Hz)
     take precedence over automatic Natural Treble rather than being silently discarded or
-    unexpectedly compounded. Bass-only custom points (0 dB above 600 Hz) coexist cleanly with
-    Natural Treble.
+    unexpectedly compounded. Bass-only custom points (0 dB above 600 Hz, or constant across
+    300-20000 Hz from right-endpoint clamping) coexist cleanly with Natural Treble.
     """
     tilt = float(t.get("tilt", 0.0))
     bass_boost = float(t.get("bass_boost", 0.0))
@@ -162,7 +162,13 @@ def target_state(t, grid=GRID):
     distinct = len({round(fq, 9) for fq, _ in pts})
     has_custom = distinct >= 2
     custom_db = custom_points_curve(grid, t) if has_custom else np.zeros(len(grid), dtype=float)
-    has_custom_hf = has_custom and bool(np.any(np.abs(custom_db[grid > NATURAL_HF_BLEND_HZ[0]]) > 1e-6))
+    hf_mask = grid > NATURAL_HF_BLEND_HZ[0]
+    anc_hf_mask = grid >= NATURAL_HF_ANCHOR_HZ[0]
+    has_custom_hf = (
+        has_custom
+        and bool(np.any(np.abs(custom_db[hf_mask]) > 1e-6))
+        and bool(np.any(anc_hf_mask) and float(np.ptp(custom_db[anc_hf_mask])) > 1e-6)
+    )
     nat_req = bool(t.get("natural_hf"))
     nat_active = nat_req and not has_custom_hf
     nat_bypassed = nat_req and has_custom_hf
@@ -194,10 +200,15 @@ def _calibration_confidence(cal, grid=GRID):
     return 1.0 - _smoothstep(np.log2(np.maximum(grid, 1.0) / f_cal_max) / 0.25)
 
 
-def _tail_noise_window(ir):
+TAIL_NOISE_MIN_IR_S = 0.50  # require >= 300 ms before the 60-85% tail so room reverb has decayed
+
+
+def _tail_noise_window(ir, fs=48000):
     """Quiet tail window (60-85% of IR) for spectral HF noise-floor estimation, or None if unusable."""
     ir = np.asarray(ir, dtype=float)
     n = len(ir)
+    if fs is not None and float(fs) > 0 and (n / float(fs)) < TAIL_NOISE_MIN_IR_S:
+        return None, 1.0
     t_lo, t_hi = int(0.60 * n), int(0.85 * n)
     if t_hi <= t_lo + 16:
         return None, 1.0
@@ -483,7 +494,7 @@ def design(cfg, meas, cal=None, verify_irs=None):
             valid_tail = True
             for wi, k in enumerate(keys):
                 ir_p = meas["irs"][k][p]
-                wn, scale = _tail_noise_window(ir_p)
+                wn, scale = _tail_noise_window(ir_p, fs)
                 if wn is None:
                     valid_tail = False
                     break

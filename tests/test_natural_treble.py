@@ -313,3 +313,60 @@ def test_web_ui_contains_target_status_and_clear_controls():
     assert "function analyzeTarget" in js
     assert "function renderTargetStatus" in js
     assert '$("#points-clear").onclick' in js
+
+
+def test_bass_only_custom_points_ending_nonzero_keep_natural_treble_active():
+    """Bass-only curves ending above 0 dB (constant across 300-20000 Hz from endpoint clamping)
+    must not bypass Natural Treble, while curves that change level above 300 Hz still do."""
+    hp = [{"type": "Highpass", "freq": 50.0, "q": 0.707}]
+    bright = hp + [{"type": "Peaking", "freq": 2500.0, "q": 1.5, "gain": +6.0}]
+    meas = _make_meas(_make_ir(bright), _make_ir(bright))
+
+    for pts in ([[30, 0], [100, +2]], [[20, +4], [250, +2]], [[20, +2], [20000, +2]]):
+        st = design.target_state(_cfg(natural_hf=True, points=pts)["target"])
+        assert st["custom_points_active"] is True
+        assert st["custom_hf_active"] is False
+        assert st["natural_hf_active"] is True
+        assert st["natural_hf_bypassed"] is False
+
+    # [[30, 0], [100, +2]] differs from [[30, -2], [100, 0]] only by a constant +2 dB offset
+    d_pos = design.design(_cfg(natural_hf=True, points=[[30, 0], [100, +2]]), meas)
+    d_zero = design.design(_cfg(natural_hf=True, points=[[30, -2], [100, 0]]), meas)
+    np.testing.assert_allclose(d_pos["target"] - 2.0, d_zero["target"], atol=1e-12)
+    assert d_pos["_common"] + 2.0 == pytest.approx(d_zero["_common"], abs=1e-12)
+    eq_pos = dsp.db(dsp.response(d_pos["speakers"][0]["eq"], FS, design.GRID))
+    eq_zero = dsp.db(dsp.response(d_zero["speakers"][0]["eq"], FS, design.GRID))
+    np.testing.assert_allclose(eq_pos, eq_zero, atol=0.1)
+
+    # Curves with a real step or slope above 300 Hz still bypass Natural Treble
+    for pts in ([[20, 0], [500, 0], [600, +2]], [[400, 0], [800, +2]]):
+        st = design.target_state(_cfg(natural_hf=True, points=pts)["target"])
+        assert st["custom_hf_active"] is True
+        assert st["natural_hf_bypassed"] is True
+
+
+def test_tail_noise_window_skips_short_high_sample_rate_irs():
+    """Fixed 32768-sample IRs at 88.2/96 kHz are too short for 60-85% tail SNR estimation
+    (still inside room reverb), so _tail_noise_window returns None until duration >= 0.50 s."""
+    ir_32k = _make_ir(n=32768, delay_samp=960)
+    ir_64k = _make_ir(n=65536, delay_samp=1920)
+    assert design._tail_noise_window(ir_32k, 44100)[0] is not None
+    assert design._tail_noise_window(ir_32k, 48000)[0] is not None
+    assert design._tail_noise_window(ir_64k, 96000)[0] is not None
+    assert design._tail_noise_window(ir_32k, 88200) == (None, 1.0)
+    assert design._tail_noise_window(ir_32k, 96000) == (None, 1.0)
+
+    # At 96 kHz with a 32768-sample IR containing simulated 200-290 ms decay energy,
+    # Natural Treble and HF design must not treat the short tail as a noisy floor.
+    rng = np.random.default_rng(7)
+    t96 = np.arange(32768) / 96000.0
+    reverb = (0.002 * np.exp(-np.maximum(t96 - 0.02, 0.0) / 0.12) * (t96 > 0.02) * rng.standard_normal(32768))
+    ir_rev = (_make_ir([{"type": "Highpass", "freq": 50.0, "q": 0.707},
+                        {"type": "Peaking", "freq": 2500.0, "q": 1.5, "gain": +6.0}],
+                       fs=96000, n=32768, delay_samp=1920) + reverb).astype(np.float32)
+    cfg = _cfg(natural_hf=True, tilt=-0.5, bass_boost=0.0)
+    cfg["sample_rate"] = 96000
+    d_96 = design.design(cfg, _make_meas(ir_rev, ir_rev, fs=96000))
+    base = design.base_target_curve(d_96["freq"], cfg["target"])
+    i25 = int(np.argmin(np.abs(d_96["freq"] - 2500.0)))
+    assert d_96["target"][i25] > base[i25] + 1.5
