@@ -18,7 +18,7 @@ measurement microphone. See the README for the setup.
 - **Natural Treble** limits the influence of broad peaks and dips. Bass-only curves with a constant offset from 300 Hz upward can keep Natural Treble active. Custom treble points take priority, so review any saved points before applying a new correction.
 - **High sample rates** skip the treble noise estimate when the impulse response is shorter than half a second. This avoids treating lingering room sound as noise at 88.2 and 96 kHz.
 - **Parametric EQ** reduces redundant filters and opposing boosts and cuts. The requested filter count is a maximum.
-- **Timing** improves direct speaker arrival detection near strong reflections and reduces duplicate and spurious timing-reference warnings.
+- **Timing** now favors the earlier direct arrival when it can be distinguished from a nearby reflection. RoomFix checks whether captures used different arrivals and keeps individual driver warnings visible alongside shared timing notes.
 - **Native playback** logs suspected clock discontinuities and protects learned clock rates during unstable periods.
 - **Verification** reports frequency response errors, estimated subwoofer timing and level, fit confidence and audio stream events. Timing estimates do not change playback automatically.
 
