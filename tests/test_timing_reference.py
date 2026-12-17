@@ -132,23 +132,24 @@ def test_selection_and_diagnostics_share_the_primary_region_edge(fs, kind, amp):
     earlier (find_peaks never reports the last sample of the slice it is given), while the
     competing-arrival analysis counted that maximum as outside the primary region. The edge is
     now the same for both at every sample rate: a resolved earlier arrival is either inside
-    the primary region, or outside it and preferred as the direct one."""
+    the primary region, or outside it and preferred as the direct one. Either way the earlier
+    arrival is selected: inside the region by the near-arrival rule."""
     probe = _probe(fs, kind)
     excl = max(1, int(round(0.0012 * fs)))
     for off in range(-2, 4):
         d = excl + off
         info = _analyze(fs, [(0.0, 1.0), (-d / fs, amp)], probe=probe)
         assert info["classification"] != "competing_earlier", (off, info["reason"])
+        later = info["candidates"][0]
         if info["selected_direct"]:
             assert info["classification"] == "direct_selected"
-            later = info["candidates"][0]
             assert later["sample"] - info["primary_sample"] > excl and later["inside_primary"] is False
-            # overlapping lobes may pull the two envelope peaks one sample apart
-            assert _selected_ms(info, fs) == pytest.approx(-d * 1000.0 / fs, abs=1500.0 / fs)
         else:
-            assert info["classification"] in ("nearby_reflection", "near_equal_nearby")
-            assert info["candidates"][0]["inside_primary"] is True
-            assert abs(_selected_ms(info, fs)) < 0.05
+            assert info["selected_near"] is True
+            assert info["classification"] == "nearby_reflection" and info["warning"] is None
+            assert later["inside_primary"] is True
+        # overlapping lobes may pull the two envelope peaks one sample apart
+        assert _selected_ms(info, fs) == pytest.approx(-d * 1000.0 / fs, abs=1500.0 / fs)
         if off >= 1:
             assert info["selected_direct"] is True, off
         if off <= 0 and kind == "1way":
@@ -183,13 +184,13 @@ def test_competing_earlier_arrival_the_selection_turns_down(seed):
 # Delay (ms, negative = earlier), amplitude -> expected classification and selected arrival (ms)
 REFLECTIONS = [
     (+0.80, 0.75, "nearby_reflection", 0.0),
-    (-0.80, 0.75, "nearby_reflection", 0.0),
-    (+0.80, 0.95, "near_equal_nearby", 0.0),
-    (-0.80, 0.95, "near_equal_nearby", 0.0),
+    (-0.80, 0.75, "nearby_reflection", -0.80),
+    (+0.80, 0.95, "nearby_reflection", 0.0),
+    (-0.80, 0.95, "nearby_reflection", -0.80),
     (+1.15, 0.75, "nearby_reflection", 0.0),
-    (-1.15, 0.75, "nearby_reflection", 0.0),
-    (+1.15, 0.95, "near_equal_nearby", 0.0),
-    (-1.15, 0.95, "near_equal_nearby", 0.0),
+    (-1.15, 0.75, "nearby_reflection", -1.15),
+    (+1.15, 0.95, "nearby_reflection", 0.0),
+    (-1.15, 0.95, "nearby_reflection", -1.15),
     (+1.23, 0.75, "clean", 0.0),
     (-1.23, 0.75, "direct_selected", -1.23),
     (+1.23, 0.95, "competing_later", 0.0),
@@ -215,21 +216,18 @@ def test_reflection_matrix(delay_ms, amp, expected, selected_ms):
     info = _analyze(fs, [(0.0, 1.0), (delay_ms * 1e-3, amp)])
     assert info["classification"] == expected
     # Overlapping lobes pull the envelope peaks together by up to ~0.1 ms at 0.8 ms spacing
-    assert _selected_ms(info, fs) == pytest.approx(selected_ms, abs=0.05)
-    if expected in ("near_equal_nearby", "competing_earlier", "competing_later", "direct_selected"):
+    assert _selected_ms(info, fs) == pytest.approx(selected_ms, abs=0.1 if abs(delay_ms) < 1.0 else 0.05)
+    if expected in ("competing_earlier", "competing_later", "direct_selected"):
         assert info["warning"]
     else:
         assert info["warning"] is None
-    if expected == "near_equal_nearby":
-        assert info["confident"] is False and info["ambiguous"] is True
-        assert info["nearby_arrival_ms"] == pytest.approx(delay_ms, abs=0.1)
-        assert info["nearby_ratio"] >= 0.85
-        assert f"{abs(info['nearby_arrival_ms']):.2f} ms apart" in info["warning"]
-        assert "primary region" in info["reason"]
     if expected == "nearby_reflection":
+        # A resolved earlier arrival inside the primary region (75 % or more here) is selected:
+        # the arrival left beside the selected one is always the later of the two
         assert info["confident"] is True
-        assert info["nearby_arrival_ms"] == pytest.approx(delay_ms, abs=0.1)
-        assert 0.5 <= info["nearby_ratio"] < 0.85
+        assert info["selected_near"] is (delay_ms < 0)
+        assert info["nearby_arrival_ms"] == pytest.approx(abs(delay_ms), abs=0.1)
+        assert info["nearby_ratio"] >= 0.5
         assert "cannot take over" in info["reason"]
     if expected == "competing_earlier":
         assert info["confident"] is False
@@ -242,7 +240,7 @@ def test_reflection_matrix(delay_ms, amp, expected, selected_ms):
     if expected == "clean" and delay_ms > 0:
         # A weaker later arrival is still recorded, without a warning
         assert info["late_reflection_ms"] == pytest.approx(delay_ms, abs=0.05)
-    if not info["selected_direct"]:
+    if not info["selected_direct"] and not info["selected_near"]:
         # Nothing but the diagnostics changed: the arrival is still the envelope maximum
         assert info["arrival"] == pytest.approx(dsp.find_arrival(info["_rec"], info["_probe"])[0], abs=1e-9)
 
@@ -267,15 +265,16 @@ def test_existing_earlier_direct_preference_is_unchanged():
 
 
 @pytest.mark.parametrize("gap_ms", (1.0, 3.0))
-def test_equal_amplitude_arrivals_are_flagged(gap_ms):
+def test_equal_amplitude_arrivals_select_the_earlier_one(gap_ms):
     fs = 48000
     info = _analyze(fs, [(0.0, 1.0), (gap_ms * 1e-3, 1.0)], noise=1e-4, seed=11)
-    assert info["warning"]
     assert info["secondary_ratio"] == pytest.approx(1.0, abs=0.05)
     if gap_ms < 1.2:
-        assert info["classification"] == "near_equal_nearby" and info["confident"] is False
+        # whichever of the two is the maximum, the earlier one is selected: nothing to warn about
+        assert info["classification"] == "nearby_reflection" and info["confident"] is True
+        assert info["warning"] is None
     else:
-        assert info["classification"] in ("competing_later", "direct_selected")
+        assert info["classification"] in ("competing_later", "direct_selected") and info["warning"]
     assert abs(_selected_ms(info, fs)) < 0.05  # the earlier of the two
 
 
@@ -290,22 +289,44 @@ def test_noisy_isolated_chirp_stays_clean(noise, snr_lo, snr_hi):
         assert abs(_selected_ms(info, fs)) < 0.05
 
 
-def test_noisy_near_equal_pair_is_ambiguous_and_weaker_pair_is_not():
-    """At ~28 dB SNR noise alone makes the selection swap within a 95 % pair but never within
-    a 75 % pair. Every capture of the 95 % pair is flagged; at ~33 dB the 75 % pair never is
-    (its measured ratio spreads by +-0.02 there, +-0.04 at 28 dB)."""
+def test_noisy_pairs_inside_the_primary_region():
+    """At ~27 dB SNR noise used to make the selection swap within a 95 % pair 1.15 ms apart.
+    The earlier arrival of a resolved pair is selected now, whichever is the stronger, so such
+    a pair never swaps and is not flagged. A pair can still swap when the earlier arrival is
+    close to 50 % of the later one: at ~30 dB, 42 % (about 51 % as measured, the chirp's own
+    sidelobe adding to it) swaps in some captures, and every capture of it is flagged."""
     fs = 48000
     swaps = 0
     for seed in range(30):
-        info = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.95)], noise=2.0, seed=seed)
-        assert info["classification"] == "near_equal_nearby"
-        assert abs(info["nearby_arrival_ms"]) == pytest.approx(1.15, abs=0.05)
+        for pair in ([(0.0, 1.0), (1.15e-3, 0.95)], [(0.0, 0.95), (1.15e-3, 1.0)], [(0.0, 0.75), (1.15e-3, 1.0)]):
+            info = _analyze(fs, pair, noise=2.0, seed=seed)
+            assert abs(_selected_ms(info, fs)) < 0.05
+            assert info["classification"] == "nearby_reflection" and info["warning"] is None
+        info = _analyze(fs, [(0.0, 0.42), (1.15e-3, 1.0)], noise=1.0, seed=seed)
+        assert info["classification"] == "ambiguous_nearby" and info["confident"] is False
+        assert abs(info["competing_delay_ms"]) == pytest.approx(1.15, abs=0.05)
+        assert "1.1" in info["warning"] and "close to the 50%" in info["warning"]
         swaps += _selected_ms(info, fs) > 0.5
-        weak = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.75)], noise=2.0, seed=seed)
-        assert abs(_selected_ms(weak, fs)) < 0.05
-        weak = _analyze(fs, [(0.0, 1.0), (1.15e-3, 0.75)], noise=1.0, seed=seed)
-        assert weak["classification"] == "nearby_reflection" and weak["warning"] is None
-    assert swaps >= 1
+    assert 3 <= swaps <= 27
+
+
+@pytest.mark.parametrize("amp,taken", ((0.55, True), (0.35, False)))
+def test_pair_close_to_the_selection_limit_is_ambiguous(amp, taken):
+    """An earlier arrival 0.9 ms before the strongest one, within 2.2 dB of the 50 % limit
+    (61 % and 43 % as measured: lobes this close interfere): taken or not, another capture may
+    decide the other way."""
+    fs = 48000
+    info = _analyze(fs, [(0.0, 1.0), (-0.9e-3, amp)], noise=1e-3, seed=4)
+    assert info["classification"] == "ambiguous_nearby"
+    assert info["confident"] is False and info["ambiguous"] is True
+    assert info["selected_near"] is taken
+    assert _selected_ms(info, fs) == pytest.approx(-0.9 if taken else 0.0, abs=0.06)
+    assert info["competing_delay_ms"] == pytest.approx(0.9 if taken else -0.9, abs=0.06)
+    assert f"selected the {'earlier' if taken else 'later'} one" in info["warning"]
+    assert "close to the 50%" in info["warning"] and "inside the" in info["reason"]
+    # clear of the limit on either side: no ambiguity
+    for clear in (0.75, 0.3):
+        assert _analyze(fs, [(0.0, 1.0), (-0.9e-3, clear)], noise=1e-3, seed=4)["ambiguous"] is False
 
 
 def test_low_snr_reference():
@@ -320,8 +341,9 @@ def test_low_snr_reference():
 SR_CASES = [
     ("isolated", [(0.0, 1.0)], None, "clean", None),
     ("shoulder", [(0.0, 1.0)], 2.2, "clean", None),
-    ("near-equal later 1.15", [(0.0, 1.0), (1.15e-3, 0.95)], None, "near_equal_nearby", 1.15),
-    ("near-equal earlier 1.15", [(0.0, 1.0), (-1.15e-3, 0.95)], None, "near_equal_nearby", -1.15),
+    ("near-equal later 1.15", [(0.0, 1.0), (1.15e-3, 0.95)], None, "nearby_reflection", 1.15),
+    ("near-equal earlier 1.15", [(0.0, 1.0), (-1.15e-3, 0.95)], None, "nearby_reflection", 1.15),
+    ("at the limit earlier 1.15", [(0.0, 1.0), (-1.15e-3, 0.5)], None, "ambiguous_nearby", None),
     ("nearby later 0.8", [(0.0, 1.0), (0.8e-3, 0.75)], None, "nearby_reflection", 0.8),
     ("later 1.25", [(0.0, 1.0), (1.25e-3, 0.9)], None, "competing_later", None),
     ("later 1.5", [(0.0, 1.0), (1.5e-3, 0.95)], None, "competing_later", None),
@@ -347,17 +369,19 @@ def test_supported_sample_rates_classify_alike(fs, kind, name, arrivals, smear_m
 def test_tv_stand_pair_model():
     """Parametric model of the LG OLED55B16LA Stand-mode reference (archive 14-15 Dec 2026):
     two arrivals 54 samples (1.125 ms) apart at 48 kHz with 94-96 % amplitude ratio. The former
-    detector reported the flank at 59 samples (1.23 ms, 70-80 %)."""
+    detector reported the flank at 59 samples (1.23 ms, 70-80 %). Whichever of the two is the
+    stronger, the earlier one is selected, so captures cannot lock onto different ones."""
     fs = 48000
     for second, amp in ((-54 / fs, 0.94), (54 / fs, 0.96)):
         info = _analyze(fs, [(0.0, 1.0), (second, amp)], noise=1e-3, seed=2)
         assert info["masked_max"]["local_max"] is False
         assert abs(info["masked_max"]["delay_ms"]) == pytest.approx(1.229, abs=0.001)
-        assert info["classification"] == "near_equal_nearby"
-        assert info["nearby_arrival_ms"] == pytest.approx(second * 1000.0, abs=0.03)
+        assert info["classification"] == "nearby_reflection" and info["warning"] is None
+        assert info["selected_near"] is (second < 0)
+        assert _selected_ms(info, fs) == pytest.approx(min(second, 0.0) * 1000.0, abs=0.03)
+        assert info["nearby_arrival_ms"] == pytest.approx(54000.0 / fs, abs=0.03)
         assert info["candidates"][0]["near_boundary"] is True
         assert info["candidates"][0]["inside_primary"] is True
-        assert "1.23" not in info["warning"] and "1.2 ms" not in info["warning"]
 
 
 def test_result_is_json_serializable():
@@ -373,7 +397,8 @@ ARCHIVE = os.environ.get("ROOMFIX_FIXTURE_DIR")
 def test_archived_measurements_reconstructed():
     """APPROXIMATION: raw chirp recordings are not archived. The reference recording is
     rebuilt as (left speaker IR, aligned to the reference arrival) convolved with the chirp.
-    Every archived 1.23 ms competing-arrival report must turn out to be a lobe flank."""
+    Every archived 1.23 ms competing-arrival report must turn out to be a lobe flank, beside a
+    resolved pair whose earlier arrival is now selected."""
     files = sorted(Path(ARCHIVE).rglob("*.npz"))
     checked = 0
     for path in files:
@@ -397,10 +422,11 @@ def test_archived_measurements_reconstructed():
             masked = info["masked_max"]
             assert masked["local_max"] is False, path.name
             assert abs(masked["delay_ms"]) == pytest.approx(1.229, abs=0.001)
-            assert info["classification"] == "near_equal_nearby", path.name
-            assert 1.0 < abs(info["nearby_arrival_ms"]) < 1.2
-            # same side as the archived report
-            assert np.sign(info["nearby_arrival_ms"]) == (-1 if ref.get("early_peak_ms") else 1)
+            # the earlier of the two arrivals is selected now: the other one is always later
+            assert info["classification"] == "nearby_reflection", path.name
+            assert 1.0 < info["nearby_arrival_ms"] < 1.2
+            # it was the stronger one where the archived report saw an earlier arrival
+            assert info["selected_near"] is bool(ref.get("early_peak_ms"))
     assert checked >= 1
 
 
@@ -435,35 +461,44 @@ def _legacy_boundary(ratios=(0.755, 0.702, 0.72), early=True, warn=True):
     return out
 
 
-def test_shared_near_equal_reference_is_one_note_when_captures_agree():
+def test_shared_ambiguous_reference_is_one_note_when_captures_agree():
+    """Every capture passed over an earlier arrival at 44-46 % of the strongest one, close to
+    the 50 % limit: one note, since they all locked onto the same arrival."""
     fs = 48000
     entries = [(label, _capture_ref(fs, [(0.0, 1.0), (-1.125e-3, amp)], noise=1e-3, seed=i))
-               for i, (label, amp) in enumerate((("Left", 0.94), ("Right", 0.95), ("Subwoofer", 0.96)))]
+               for i, (label, amp) in enumerate((("Left", 0.36), ("Right", 0.37), ("Subwoofer", 0.38)))]
+    assert all(not tr["selected_near"] for _, tr in entries)
     out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
     assert out["consistent"] is True and out["warning"] is None
     assert out["note"].count("Timing reference") == 1
     assert "Left, Right and Subwoofer" in out["note"]
     assert "1.12 ms apart" in out["note"]
-    assert re.search(r"reached 9\d–9\d% of the selected one", out["note"])
+    assert re.search(r"the earlier one reached 4\d–4\d% of the later one", out["note"])
     assert [c["label"] for c in out["captures"]] == ["Left", "Right", "Subwoofer"]
-    assert all(c["classification"] == "near_equal_nearby" for c in out["captures"])
+    assert all(c["classification"] == "ambiguous_nearby" for c in out["captures"])
     assert all(c["selection_shift_ms"] == 0.0 for c in out["captures"])
+    # analyses stored by 0.4.9 builds before this name read the same
+    renamed = [(label, dict(tr, classification="near_equal_nearby")) for label, tr in entries]
+    assert diagnostics.consolidate_timing_reference(renamed, "Left", fs)["note"] == out["note"]
 
 
 def test_captures_locked_onto_different_arrivals_is_a_warning():
-    """Left and Right locked onto the earlier of two arrivals 1.15 ms apart, the subwoofer
-    capture onto the later one: the subwoofer's delay is then off by 1.15 ms."""
+    """An earlier arrival 1.15 ms before the strongest one, close to the 50 % limit: Left's and
+    Right's captures took it, the subwoofer delay sync capture did not. The subwoofer's delay
+    is then off by 1.15 ms."""
     fs = 48000
-    earlier_wins = [(0.0, 1.0), (1.15e-3, 0.95)]
-    later_wins = [(0.0, 0.95), (1.15e-3, 1.0)]
-    entries = [("Left", _capture_ref(fs, earlier_wins)), ("Right", _capture_ref(fs, earlier_wins)),
-               ("Subwoofer", _capture_ref(fs, later_wins))]
+    taken = [(0.0, 0.46), (1.15e-3, 1.0)]
+    passed = [(0.0, 0.38), (1.15e-3, 1.0)]
+    entries = [("Left", _capture_ref(fs, taken)), ("Right", _capture_ref(fs, taken)),
+               ("Subwoofer", _capture_ref(fs, passed))]
+    assert [tr["selected_near"] for _, tr in entries] == [True, True, False]
     assert entries[0][1]["nearby_arrival_ms"] > 0 > entries[2][1]["nearby_arrival_ms"]
     out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
     assert out["consistent"] is False
     assert out["offset_ms"] == pytest.approx(1.15, abs=0.03)
     assert "Left and Right on the earlier one, Subwoofer on the later one" in out["warning"]
     assert "may be off by 1.15 ms" in out["warning"]
+    assert "close to the limit" in out["warning"]
     assert out["note"] is None
     assert {c["label"]: c["selection_shift_ms"] for c in out["captures"]} == pytest.approx(
         {"Left": 0.0, "Right": 0.0, "Subwoofer": 1.146}, abs=0.03)
@@ -472,10 +507,35 @@ def test_captures_locked_onto_different_arrivals_is_a_warning():
 def test_flip_check_needs_an_asymmetric_pair():
     """Arrivals on both sides at the same distance are not a sign of a different choice."""
     fs = 48000
-    sym = [(0.0, 1.0), (-0.9e-3, 0.6), (0.9e-3, 0.6)]
-    out = diagnostics.consolidate_timing_reference(
-        [("Left", _capture_ref(fs, sym)), ("Right", _capture_ref(fs, sym, noise=1e-3, seed=3))], "Left", fs)
+    left, right = (_capture_ref(fs, [(0.0, 1.0)], noise=1e-3, seed=i) for i in range(2))
+    left["arrivals"] = [[-0.9, 0.6], [0.9, 0.6]]
+    right["arrivals"] = [[-0.89, 0.62], [0.91, 0.58]]
+    out = diagnostics.consolidate_timing_reference([("Left", left), ("Right", right)], "Left", fs)
     assert out["consistent"] is True and out["warning"] is None and out["note"] is None
+
+
+def test_flip_past_a_weak_direct_arrival_is_a_warning():
+    """One capture switched to a direct arrival at 36 % of a reflection 3 ms later, another
+    stayed on the reflection (the direct arrival at 34 % there, under the 35 % limit): their
+    drivers' IRs are 3 ms apart. Captures used to list only arrivals of 50 % or more of the
+    selected one, so the one that stayed did not list the direct arrival it passed over, and
+    the two looked consistent."""
+    fs = 48000
+    switched = _capture_ref(fs, [(0.0, 0.36), (3e-3, 1.0)], noise=1e-3, seed=1)
+    stayed = _capture_ref(fs, [(0.0, 0.34), (3e-3, 1.0)], noise=1e-3, seed=2)
+    assert switched["selected_direct"] is True and stayed["selected_direct"] is False
+    assert all(c["ratio"] >= 0.5 for c in stayed["candidates"]) and stayed["arrivals"]
+    for first, second in ((("Left", switched), ("Right", stayed)), (("Left", stayed), ("Right", switched))):
+        out = diagnostics.consolidate_timing_reference([first, second], "Left", fs)
+        assert out["consistent"] is False
+        assert out["offset_ms"] == pytest.approx(3.0, abs=0.05)
+        early, late = (first[0], second[0]) if first[1] is switched else (second[0], first[0])
+        assert f"({early} on the earlier one, {late} on the later one)" in out["warning"]
+    # on the same side of the limit, the captures agree
+    for amps in ((0.36, 0.37), (0.33, 0.34)):
+        entries = [(name, _capture_ref(fs, [(0.0, amp), (3e-3, 1.0)], noise=1e-3, seed=i))
+                   for i, (name, amp) in enumerate(zip(("Left", "Right"), amps))]
+        assert diagnostics.consolidate_timing_reference(entries, "Left", fs)["consistent"] is True
 
 
 def test_clean_references_consolidate_to_nothing():
@@ -507,6 +567,30 @@ def test_direct_selected_references_consolidate():
     assert out["warning"].count("locked onto an earlier direct arrival") == 1
     assert "in Left and Right (a reflection 1.23 ms later" in out["warning"]
     assert out["consistent"] is True
+
+
+def test_pair_next_to_a_selected_direct_arrival():
+    """After a switch to an earlier direct arrival (60 % of a reflection 3 ms later), a resolved
+    arrival 0.9 ms before it is the direct sound when it reaches 50 % of it and 35 % of the
+    strongest. Close to the 35 % it can go either way: that pair is what the capture reports.
+    (It used to be dropped: the switch always set its own warning first.)"""
+    fs = 48000
+    clear = _analyze(fs, [(0.0, 0.6), (-0.9e-3, 0.55), (3e-3, 1.0)], noise=1e-3, seed=0)
+    assert clear["selected_direct"] is True and clear["selected_near"] is True
+    assert clear["classification"] == "direct_selected"
+    assert _selected_ms(clear, fs) == pytest.approx(-0.9, abs=0.06)
+    assert "then a resolved arrival" in clear["reason"]
+
+    arrivals = [(0.0, 0.6), (-0.9e-3, 0.33), (3e-3, 1.0)]
+    info = _analyze(fs, arrivals, noise=1e-3, seed=0)
+    assert info["selected_direct"] is True
+    assert info["classification"] == "ambiguous_nearby" and info["confident"] is False
+    assert "of the strongest arrival, close to the 35%" in info["warning"]
+    assert "selected a distinct earlier arrival" in info["reason"]
+    entries = [(n, _capture_ref(fs, arrivals, noise=1e-3, seed=i)) for i, n in enumerate(("Left", "Right"))]
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["warning"] is None
+    assert "two arrivals 0.8" in out["note"] and "reflection" not in out["note"]
 
 
 def test_legacy_9_8_ms_reports_consolidate_and_keep_their_warning():
@@ -557,16 +641,39 @@ def test_audit_lists_a_shared_reference_once_and_keeps_per_driver_data():
     json.dumps(audit["timing_reference"])
 
 
-def test_audit_near_equal_note_per_position():
+def test_audit_ambiguous_note_per_position():
     fs = 48000
-    pair = _capture_ref(fs, [(0.0, 1.0), (1.125e-3, 0.95)])
+    pair = _capture_ref(fs, [(0.0, 1.0), (-1.125e-3, 0.37)])
     clean = _capture_ref(fs, [(0.0, 1.0)])
     meas, cfg = _one_way_meas({"s0w0": [pair, clean], "s1w0": [pair, clean]}, n_pos=2)
     audit = diagnostics.audit_measurement(meas, cfg)
     lines = [i for i in audit["issues"] if "Timing reference" in i]
-    assert lines == [i for i in lines if i.startswith("Position 1: Timing reference (chirp from Left): two nearly")]
+    assert lines == [i for i in lines if i.startswith("Position 1: Timing reference (chirp from Left): two arrivals")]
     assert len(lines) == 1
     assert audit["excluded_positions"] == []
+
+
+def test_per_position_timing_lines_leave_room_for_driver_issues():
+    """Six positions, each with a timing-reference note, and a level drop at position 4: the
+    timing lines used to take the room the per-driver messages had (eight lines with the
+    excluded-positions line), so only one of the drivers' messages was listed."""
+    fs = 48000
+    pair = _capture_ref(fs, [(0.0, 1.0), (-1.125e-3, 0.37)])
+    meas, cfg = _one_way_meas({"s0w0": [pair] * 6, "s1w0": [pair] * 6}, n_pos=6)
+    meas["quality"] = {k: [dict(q) for q in rows] for k, rows in meas["quality"].items()}
+    for key in ("s0w0", "s1w0"):
+        meas["irs"][key][3] = meas["irs"][key][3] * 0.1
+    for pi in (1, 4):
+        meas["quality"]["s0w0"][pi]["discontinuity"] = {"discontinuity": False, "reason": "Short dropout."}
+    audit = diagnostics.audit_measurement(meas, cfg)
+    assert audit["excluded_positions"] == [4]
+    timing = [i for i in audit["issues"] if "Timing reference" in i]
+    assert [i.split(":")[0] for i in timing] == [f"Position {p}" for p in range(1, 7)]
+    drivers = [i for i in audit["issues"] if i.startswith(("s0w0", "s1w0"))]
+    assert drivers == ["s0w0 pos 2: Short dropout.", "s0w0 pos 4: Level -20.0 dB below other positions "
+                       "(possible mic obstruction or dropout).", "s0w0 pos 5: Short dropout.",
+                       "s1w0 pos 4: Level -20.0 dB below other positions (possible mic obstruction or dropout)."]
+    assert audit["issues"][0].startswith("Excluded unreliable microphone position(s) 4")
 
 
 def test_measurement_warnings_replace_legacy_per_driver_lines():
@@ -588,7 +695,8 @@ def test_measurement_warnings_replace_legacy_per_driver_lines():
 @pytest.mark.parametrize("flip", (False, True))
 def test_simulated_measurement_reports_shared_reference_once(monkeypatch, flip):
     """Wiring through Measurer.measure(): each capture's reference analysis is replaced by a
-    near-equal pair (the subwoofer-free demo has four captures of the same chirp)."""
+    pair close to the selection limit (the subwoofer-free demo has four captures of the same
+    chirp)."""
     from roomfix import config, measure, sim
 
     real = diagnostics.analyze_timing_reference
@@ -599,10 +707,11 @@ def test_simulated_measurement_reports_shared_reference_once(monkeypatch, flip):
         n = len(calls)
         calls.append(n)
         d = -1.125 if (flip and n == 3) else 1.125
-        info.update(classification="near_equal_nearby", confident=False, ambiguous=True,
-                    warning="Timing reference has two nearly equal arrivals 1.12 ms apart.",
+        info.update(classification="ambiguous_nearby", confident=False, ambiguous=True,
+                    warning="Timing reference has two arrivals 1.12 ms apart and selected the earlier one.",
                     nearby_arrival_ms=d, nearby_ratio=0.95, competing_delay_ms=d, competing_ratio=0.95,
-                    autocorr_width_ms=0.34, candidates=[{"sample": 0, "delay_ms": d, "ratio": 0.95}])
+                    autocorr_width_ms=0.34, candidates=[{"sample": 0, "delay_ms": d, "ratio": 0.95}],
+                    arrivals=[[d, 0.95]])
         return info
 
     monkeypatch.setattr(diagnostics, "analyze_timing_reference", fake)
@@ -620,5 +729,5 @@ def test_simulated_measurement_reports_shared_reference_once(monkeypatch, flip):
     audit = diagnostics.audit_measurement(meas, cfg)
     assert len([i for i in audit["issues"] if "Timing reference" in i]) == 1
     # per-driver analyses are all kept
-    assert all(meas["quality"][k][0]["timing_ref"]["classification"] == "near_equal_nearby"
+    assert all(meas["quality"][k][0]["timing_ref"]["classification"] == "ambiguous_nearby"
                for k in ("s0w0", "s0w1", "s1w0", "s1w1"))
