@@ -1103,6 +1103,7 @@ def audit_measurement(meas, cfg):
     # One timing-reference finding per position: the same chirp is captured with every driver
     reference = driver_label(cfg, f"s0w{n_ways - 1}") if cfg["speakers"] else None
     timing = []
+    timing_lines = []
     for pi in range(n_pos):
         entries = []
         for key in keys:
@@ -1121,14 +1122,20 @@ def audit_measurement(meas, cfg):
         for text in (summary["warning"], summary["note"]):
             if text:
                 any_warn = True
-                issues.append(f"Position {pi + 1}: {text}" if n_pos > 1 else text)
+                timing_lines.append(f"Position {pi + 1}: {text}" if n_pos > 1 else text)
+    # Per-driver messages keep the room they had before the timing reference was reported once
+    # per position (at most 8 lines with the excluded-positions line); the shared timing lines,
+    # one or two per position, come on top of them instead of using it up
+    driver_lines = []
+    budget = 8 - len(issues)
     for key, rows in per_driver.items():
         for r in rows:
             for msg in r["issues"]:
                 any_warn = True
-                if len(issues) < 8:
+                if len(driver_lines) < budget:
                     tag = f"{key} pos {r['position']}" if n_pos > 1 else key
-                    issues.append(f"{tag}: {msg}")
+                    driver_lines.append(f"{tag}: {msg}")
+    issues += timing_lines + driver_lines
 
     status = "degraded" if excluded else ("warning" if any_warn else "good")
     return {

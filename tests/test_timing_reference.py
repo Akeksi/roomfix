@@ -653,6 +653,29 @@ def test_audit_ambiguous_note_per_position():
     assert audit["excluded_positions"] == []
 
 
+def test_per_position_timing_lines_leave_room_for_driver_issues():
+    """Six positions, each with a timing-reference note, and a level drop at position 4: the
+    timing lines used to take the room the per-driver messages had (eight lines with the
+    excluded-positions line), so only one of the drivers' messages was listed."""
+    fs = 48000
+    pair = _capture_ref(fs, [(0.0, 1.0), (-1.125e-3, 0.37)])
+    meas, cfg = _one_way_meas({"s0w0": [pair] * 6, "s1w0": [pair] * 6}, n_pos=6)
+    meas["quality"] = {k: [dict(q) for q in rows] for k, rows in meas["quality"].items()}
+    for key in ("s0w0", "s1w0"):
+        meas["irs"][key][3] = meas["irs"][key][3] * 0.1
+    for pi in (1, 4):
+        meas["quality"]["s0w0"][pi]["discontinuity"] = {"discontinuity": False, "reason": "Short dropout."}
+    audit = diagnostics.audit_measurement(meas, cfg)
+    assert audit["excluded_positions"] == [4]
+    timing = [i for i in audit["issues"] if "Timing reference" in i]
+    assert [i.split(":")[0] for i in timing] == [f"Position {p}" for p in range(1, 7)]
+    drivers = [i for i in audit["issues"] if i.startswith(("s0w0", "s1w0"))]
+    assert drivers == ["s0w0 pos 2: Short dropout.", "s0w0 pos 4: Level -20.0 dB below other positions "
+                       "(possible mic obstruction or dropout).", "s0w0 pos 5: Short dropout.",
+                       "s1w0 pos 4: Level -20.0 dB below other positions (possible mic obstruction or dropout)."]
+    assert audit["issues"][0].startswith("Excluded unreliable microphone position(s) 4")
+
+
 def test_measurement_warnings_replace_legacy_per_driver_lines():
     legacy = dict(_legacy_boundary())
     stored = [f"{name}: {tr['warning']}" for name, tr in _legacy_boundary()] + ["Subwoofer: noisy measurement."]
