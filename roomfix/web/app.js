@@ -277,8 +277,12 @@ function analyzeTarget(t) {
   };
   let hasCustomHf = false;
   if (hasCustom) {
-    const probes = [600.01, 20000, ...pf.filter((fq) => fq > 600)];
-    hasCustomHf = probes.some((fq) => Math.abs(interpLog(fq)) > 1e-6);
+    const hfProbes = [600.01, 20000, ...pf.filter((fq) => fq > 600)];
+    const hfNonZero = hfProbes.some((fq) => Math.abs(interpLog(fq)) > 1e-6);
+    const ancProbes = [300, 20000, ...pf.filter((fq) => fq > 300)];
+    const ancVals = ancProbes.map(interpLog);
+    const ancVaries = Math.max(...ancVals) - Math.min(...ancVals) > 1e-6;
+    hasCustomHf = hfNonZero && ancVaries;
   }
   const natReq = !!t.natural_hf;
   return {
