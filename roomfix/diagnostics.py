@@ -53,7 +53,6 @@ REF_DISTINCT_VALLEY = 0.85
 REF_SIDELOBE_MARGIN = 2.0     # must exceed twice the chirp's own autocorrelation sidelobe at that lag
 REF_MIN_WIDTH_FRACTION = 0.5  # width at half prominence vs. the chirp autocorrelation main lobe
 REF_REPORT_RATIO = 0.50       # weaker distinct arrivals are not listed
-REF_NEAR_EQUAL_RATIO = 0.85   # a resolved arrival this strong can swap places with the selected one
 REF_EARLY_NOTE_RATIO = 0.50   # early_peak_ms
 REF_EARLY_WARN_RATIO = 0.70   # competing earlier arrival outside the primary region
 REF_LATE_NOTE_RATIO = 0.70    # late_reflection_ms
@@ -162,18 +161,21 @@ def select_arrival(env, fs, resolution=None):
     Neither rule acts unless the strongest peak is 18 dB above the envelope median, and every
     arrival either rule selects stands 10 times above it.
     Returns `k` (the selected sample), `k_max` (the strongest), `direct` (rule 1 moved the
-    selection) and `near_from` (the sample rule 2 moved it from, or None).
+    selection), `near_from` (the sample rule 2 moved it from, or None) and `near_lobes`: every
+    resolved earlier arrival rule 2 weighed, with `headroom` (how far above its nearest limit
+    it is: 1.0 at the limit) and that `limit` ("ratio", "strongest" or "noise").
     """
     env = np.asarray(env, dtype=float)
     k_max = int(np.argmax(env))
     peak = float(env[k_max])
-    out = {"k": k_max, "k_max": k_max, "direct": False, "near_from": None}
+    out = {"k": k_max, "k_max": k_max, "direct": False, "near_from": None, "near_lobes": []}
     med = float(np.median(env)) + 1e-12
     if peak <= 0.0 or float(dsp.db(peak / med)) < REF_MIN_SNR_DB:
         return out
     span = int(round(REF_SEARCH_S * fs))
     excl = max(1, int(round(REF_PRIMARY_S * fs)))
     floor = max(REF_DIRECT_RATIO * peak, 10.0 * med)
+    floor_kind = "strongest" if REF_DIRECT_RATIO * peak >= 10.0 * med else "noise"
     k = k_max
     lo = max(0, k_max - span)
     if k_max > excl + lo:
@@ -188,14 +190,42 @@ def select_arrival(env, fs, resolution=None):
                 out["direct"] = True
                 break
     if resolution is not None:
-        near = [c["sample"] for c in _reference_peaks(env, k, fs, resolution, excl, excl)
-                if c["delay_samples"] < 0 and c["genuine"] and float(env[c["sample"]]) >= floor
-                and float(env[c["sample"]]) >= REF_NEAR_RATIO * float(env[k])]
+        ref = float(env[k])
+        for c in _reference_peaks(env, k, fs, resolution, excl, excl):
+            if c["delay_samples"] >= 0 or not c["genuine"]:
+                continue
+            h = float(env[c["sample"]])
+            by_ratio, by_floor = h / (REF_NEAR_RATIO * ref), h / floor
+            out["near_lobes"].append({"sample": c["sample"], "ratio": h / ref, "headroom": min(by_ratio, by_floor),
+                                      "limit": "ratio" if by_ratio <= by_floor else floor_kind})
+        near = [lobe["sample"] for lobe in out["near_lobes"] if lobe["headroom"] >= 1.0]
         if near:
             out["near_from"] = k
             k = min(near)
     out["k"] = int(k)
     return out
+
+
+def _selection_tip(sel):
+    """The pair of arrivals rule 2 of select_arrival decided within REF_SELECTION_MARGIN of
+    one of its limits, where another capture of the same chirp may decide the other way:
+    (the earlier arrival's lobe, the sample of the other arrival of the pair, whether the
+    earlier one was taken), or None."""
+    k = sel["k"]
+    k0 = k if sel["near_from"] is None else sel["near_from"]
+    best = None
+    for lobe in sel["near_lobes"]:
+        if lobe["sample"] == k and lobe["headroom"] < REF_SELECTION_MARGIN:
+            # taken; without it, the next qualifying arrival (or the one it replaced) would be
+            later = [m["sample"] for m in sel["near_lobes"] if m["headroom"] >= 1.0 and m["sample"] > k]
+            tip = (lobe, min(later + [k0]), True)
+        elif lobe["sample"] < k and 1.0 / REF_SELECTION_MARGIN <= lobe["headroom"] < 1.0:
+            tip = (lobe, k, False)  # passed over
+        else:
+            continue
+        if best is None or abs(np.log(lobe["headroom"])) < abs(np.log(best[0]["headroom"])):
+            best = tip
+    return best
 
 
 def _masked_maximum(env, k, fs, excl, span, peak_samples):
@@ -218,7 +248,7 @@ def _masked_maximum(env, k, fs, excl, span, peak_samples):
 def _empty_reference(warning):
     return {"arrival": 0.0, "snr_db": 0.0, "confident": False, "secondary_ratio": 1.0,
             "early_peak_ms": None, "late_reflection_ms": None, "selected_direct": False,
-            "warning": warning, "classification": "invalid", "ambiguous": False, "reason": warning,
+            "selected_near": False, "warning": warning, "classification": "invalid", "ambiguous": False, "reason": warning,
             "primary_sample": None, "secondary_sample": None, "secondary_delay_ms": None,
             "nearby_arrival_ms": None, "nearby_ratio": None, "competing_delay_ms": None,
             "competing_ratio": None, "exclusion_ms": None,
@@ -228,23 +258,27 @@ def _empty_reference(warning):
 def analyze_timing_reference(rec_head, probe, fs):
     """Evaluate matched-filter arrival and confidence of a timing chirp.
 
-    Prefers the earliest distinct direct arrival (outside the +-1.2 ms primary region and
-    within 20 ms before the global envelope maximum) when it exceeds both 35% of the
-    strongest reflection peak and 20 dB above the noise floor, preventing late room
-    reflections from shifting the impulse timeline or masquerading as direct sound.
+    The arrival is chosen by select_arrival, as the speaker arrivals in design are: an earlier
+    distinct arrival of 35 % or more of the strongest one is the direct arrival, more than
+    1.2 ms (and at most 20 ms) before it; within 1.2 ms of the selected one, a resolved earlier
+    arrival is when it also reaches 50 % of that one. Reflections cannot shift the impulse
+    timeline then, and a wall close behind the reference speaker (a reflection about 1.1 ms
+    after its direct sound, as strong or stronger) cannot make captures of the same chirp lock
+    onto different arrivals.
 
     Competing arrivals are genuine local maxima of the unmasked correlation envelope that are
     resolved from the selected arrival (separated by at least the chirp's autocorrelation
     width, with a valley below 85 % of the lower peak, measurable prominence, a lobe at least
     half as wide as the chirp's own and a level well above the chirp's own sidelobes).
 
-    - Outside the +-1.2 ms primary region the earlier limits apply: an earlier arrival of
-      70 % or more makes the reference not confident, a later one of 85 % or more is reported.
-    - Inside it, a resolved arrival of 85 % or more is near-equal: the selection can lock
-      onto either one, so the reference is ambiguous by their separation. A weaker one is a
-      nearby reflection that cannot take over the selection; it is listed without a warning.
-
-    The selected arrival itself is never changed by this analysis.
+    - Outside the +-1.2 ms primary region: an earlier arrival of 70 % or more that the
+      selection did not take makes the reference not confident, a later one of 85 % or more is
+      reported.
+    - Inside it, when a resolved earlier arrival came within REF_SELECTION_MARGIN (2.2 dB) of
+      a limit of the selection, taken or not, another capture may decide the other way: the
+      reference is ambiguous by their separation (ambiguous_nearby). Any other resolved arrival
+      there is a nearby reflection that cannot take over the selection; it is listed without
+      a warning.
     """
     rec_head = np.asarray(rec_head, dtype=float)
     probe = np.asarray(probe, dtype=float)
@@ -258,21 +292,24 @@ def analyze_timing_reference(rec_head, probe, fs):
     span = int(round(REF_SEARCH_S * fs))
     excl = max(1, int(round(REF_PRIMARY_S * fs)))
 
-    # A genuine earlier direct wavefront before the global maximum: a local maximum more than
-    # `excl` samples (outside the primary region, as the competing-arrival analysis below counts
-    # it) and at most `span` samples earlier
-    sel = select_arrival(env, fs)
+    # The earliest genuine wavefront: a distinct earlier arrival more than `excl` samples
+    # (outside the primary region, as the competing-arrival analysis below counts it) and at
+    # most `span` samples before the global maximum, then a resolved earlier one within `excl`
+    # of that, told from the chirp's own sidelobes by its autocorrelation
+    ac = reference_autocorrelation(probe, fs)
+    sel = select_arrival(env, fs, ac)
     k = sel["k"]
     switched_to_direct = sel["direct"]
+    near_from = sel["near_from"]
+    k_direct = k if near_from is None else near_from  # where the first rule left the selection
 
     selected_peak = float(env[k])
     snr_db = float(dsp.db(selected_peak / med))
     arrival = float(k + dsp._parabola(env, k))
 
     # Competing arrivals: genuine local maxima of the unmasked envelope within +-20 ms
-    ac = reference_autocorrelation(probe, fs)
     peaks = _reference_peaks(env, k, fs, ac, excl, span)
-    if switched_to_direct:
+    if k != k_max:
         # The selection has already established the stronger later arrival as distinct.
         for c in peaks:
             if c["sample"] == k_max:
@@ -282,7 +319,7 @@ def analyze_timing_reference(rec_head, probe, fs):
                 "sample": k_max, "delay_samples": int(k_max - k),
                 "delay_ms": round((k_max - k) * 1000.0 / fs, 3),
                 "ratio": round(peak_max / max(selected_peak, 1e-30), 3), "prominence": None,
-                "valley_ratio": None, "width_ms": None, "inside_primary": False,
+                "valley_ratio": None, "width_ms": None, "inside_primary": bool(k_max - k <= excl),
                 "near_boundary": False, "genuine": True,
             })
     genuine = sorted((c for c in peaks if c["genuine"]), key=lambda c: -c["ratio"])
@@ -301,62 +338,75 @@ def analyze_timing_reference(rec_head, probe, fs):
                      if early_out and early_out["ratio"] >= REF_EARLY_NOTE_RATIO else None)
     late_reflection_ms = (round(late_out["delay_ms"], 2)
                           if late_out and late_out["ratio"] >= REF_LATE_NOTE_RATIO else None)
-    near_equal = nearby is not None and nearby["ratio"] >= REF_NEAR_EQUAL_RATIO
+    tip = _selection_tip(sel)
+    excl_ms = excl * 1000.0 / fs
+    margin_db = 20.0 * np.log10(REF_SELECTION_MARGIN)
 
-    def near_equal_text(c):
-        gap = abs(c["delay_ms"])
-        other, chosen = ("earlier", "later") if c["delay_samples"] < 0 else ("later", "earlier")
-        return (f"Timing reference has two nearly equal arrivals {gap:.2f} ms apart (selected the {chosen} one; "
-                f"the {other} one reached {c['ratio'] * 100:.0f}%); it can lock onto either, "
-                f"which moves the reference by {gap:.2f} ms.")
+    # How the selection got where it is, for the reason
+    path = []
+    if switched_to_direct:
+        path.append(f"selected a distinct earlier arrival {(k_max - k_direct) * 1000.0 / fs:.2f} ms before the "
+                    f"strongest one ({float(env[k_direct]) / max(peak_max, 1e-30) * 100:.0f}% of it)")
+    if near_from is not None:
+        path.append(f"{'then ' if switched_to_direct else 'selected '}a resolved arrival "
+                    f"{(near_from - k) * 1000.0 / fs:.2f} ms before {'that one' if switched_to_direct else 'the strongest one'} "
+                    f"({selected_peak / float(env[near_from]) * 100:.0f}% of it): a reflection can be stronger, "
+                    "but never arrives first")
+
+    pair = None
+    if tip is not None:
+        lobe, other, taken = tip
+        pair = other if taken else lobe["sample"]  # the other arrival of the pair
+        gap = abs(pair - k) * 1000.0 / fs
+        h = float(env[lobe["sample"]])
+        limit = {
+            "ratio": f"the earlier one reached {lobe['ratio'] * 100:.0f}% of the later one, close to the "
+                     f"{REF_NEAR_RATIO * 100:.0f}% from which an earlier arrival is taken",
+            "strongest": f"the earlier one reached {h / peak_max * 100:.0f}% of the strongest arrival, close to the "
+                         f"{REF_DIRECT_RATIO * 100:.0f}% from which an earlier arrival is taken",
+            "noise": f"the earlier one stands {dsp.db(h / med):.0f} dB above the median level, close to the "
+                     "20 dB from which an earlier arrival is taken",
+        }[lobe["limit"]]
+        tip_warning = (f"Timing reference has two arrivals {gap:.2f} ms apart and selected the "
+                       f"{'earlier' if taken else 'later'} one; {limit}, so another capture may lock onto the "
+                       f"{'later' if taken else 'earlier'} one, which moves the reference by {gap:.2f} ms.")
+        tip_reason = (f"resolved earlier arrival inside the {excl_ms:.2f} ms primary region "
+                      f"{'taken' if taken else 'passed over'} within {margin_db:.1f} dB of a selection limit: {limit}")
 
     warning = None
     reason = None
     classification = "clean"
     confident = snr_db >= REF_MIN_SNR_DB
-    excl_ms = excl * 1000.0 / fs
     if snr_db < REF_MIN_SNR_DB:
         classification = "low_snr"
         warning = f"Low timing-reference SNR ({snr_db:.1f} dB)."
         reason = warning
+    elif tip is not None:
+        # The pair next to the selected arrival decides where the reference is
+        classification = "ambiguous_nearby"
+        confident = False
+        warning = tip_warning
+        reason = tip_reason
     elif switched_to_direct:
         lag_ms = (k_max - k) * 1000.0 / fs
-        marginal = (selected_peak < REF_DIRECT_RATIO * REF_SELECTION_MARGIN * peak_max) or (snr_db < 25.0)
+        marginal = (float(env[k_direct]) < REF_DIRECT_RATIO * REF_SELECTION_MARGIN * peak_max) or (snr_db < 25.0)
         confident = not marginal
-        reason = (f"selected a distinct earlier arrival {lag_ms:.2f} ms before the strongest one "
-                  f"({selected_peak / max(peak_max, 1e-30) * 100:.0f}% of it)")
-        if near_equal:
-            # The pair next to the selected direct arrival decides where the reference is
-            classification = "near_equal_nearby"
-            confident = False
-            warning = near_equal_text(nearby)
-            reason += (f"; a resolved arrival {abs(nearby['delay_ms']):.2f} ms away inside the primary "
-                       f"region reached {nearby['ratio'] * 100:.0f}% of it")
-        else:
-            classification = "direct_selected"
-            if secondary_ratio >= 0.90 or marginal:
-                warning = (f"Timing reference locked onto earlier direct arrival "
-                           f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
+        classification = "direct_selected"
+        if secondary_ratio >= 0.90 or marginal:
+            warning = (f"Timing reference locked onto earlier direct arrival "
+                       f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
     else:
         flags = []
-        if near_equal:
-            flags.append((nearby["ratio"], "near_equal_nearby", nearby))
         if early_out and early_out["ratio"] >= REF_EARLY_WARN_RATIO:
             flags.append((early_out["ratio"], "competing_earlier", early_out))
         if late_out and late_out["ratio"] >= REF_LATE_WARN_RATIO:
             flags.append((late_out["ratio"], "competing_later", late_out))
-        if any(kind in ("near_equal_nearby", "competing_earlier") for _, kind, _ in flags):
+        if any(kind == "competing_earlier" for _, kind, _ in flags):
             confident = False
         if flags:
             _, classification, c = max(flags, key=lambda f: (f[0], f[2]["delay_samples"] < 0))
             gap = abs(c["delay_ms"])
-            if classification == "near_equal_nearby":
-                warning = near_equal_text(c)
-                reason = (f"resolved arrival {gap:.2f} ms {'earlier' if c['delay_samples'] < 0 else 'later'} "
-                          f"inside the {excl_ms:.2f} ms primary region reached {c['ratio'] * 100:.0f}% "
-                          f"(near-equal limit {REF_NEAR_EQUAL_RATIO * 100:.0f}%), valley "
-                          f"{c['valley_ratio'] * 100:.0f}% of its height")
-            elif classification == "competing_earlier":
+            if classification == "competing_earlier":
                 warning = (f"Timing reference has a competing earlier arrival ({gap:.1f} ms earlier, "
                            f"{c['ratio'] * 100:.0f}% of peak); speaker delay may be sensitive to reflections.")
                 reason = (f"distinct earlier local maximum {gap:.2f} ms before the selected arrival, outside "
@@ -369,20 +419,26 @@ def analyze_timing_reference(rec_head, probe, fs):
         elif nearby is not None and nearby["ratio"] >= REF_REPORT_RATIO:
             classification = "nearby_reflection"
             reason = (f"resolved arrival {abs(nearby['delay_ms']):.2f} ms "
-                      f"{'earlier' if nearby['delay_samples'] < 0 else 'later'} at "
-                      f"{nearby['ratio'] * 100:.0f}% is below the {REF_NEAR_EQUAL_RATIO * 100:.0f}% "
-                      "near-equal limit; it cannot take over the selection")
+                      f"{'earlier' if nearby['delay_samples'] < 0 else 'later'} at {nearby['ratio'] * 100:.0f}% "
+                      f"inside the primary region cannot take over the selection, which takes an earlier "
+                      f"arrival from {REF_NEAR_RATIO * 100:.0f}% of the later one and "
+                      f"{REF_DIRECT_RATIO * 100:.0f}% of the strongest")
     if reason is None and masked is not None and not masked["local_max"] and masked["ratio"] >= REF_REPORT_RATIO:
         reason = (f"no competing arrival: the largest sample outside the primary region "
                   f"({masked['delay_ms']:+.2f} ms, {masked['ratio'] * 100:.0f}%) lies on the flank of a lobe, "
                   "not on a peak of its own")
+    if path and classification != "low_snr":
+        reason = "; ".join(path + ([reason] if reason else []))
 
     listed = [c for c in genuine if c["ratio"] >= REF_REPORT_RATIO][:REF_MAX_LISTED]
     # every arrival another capture of this chirp could lock onto, for consolidate_timing_reference
     reachable = [c for c in genuine
                  if float(env[c["sample"]]) >= REF_DIRECT_RATIO / REF_SELECTION_MARGIN * peak_max]
-    behind = {"near_equal_nearby": nearby, "competing_earlier": early_out, "competing_later": late_out,
+    behind = {"competing_earlier": early_out, "competing_later": late_out,
               "nearby_reflection": nearby, "direct_selected": secondary}.get(classification)
+    if classification == "ambiguous_nearby":
+        behind = {"delay_ms": round((pair - k) * 1000.0 / fs, 3),
+                  "ratio": round(float(env[pair]) / max(selected_peak, 1e-30), 3)}
     return {
         "arrival": arrival,
         "snr_db": round(snr_db, 1),
@@ -390,6 +446,7 @@ def analyze_timing_reference(rec_head, probe, fs):
         "early_peak_ms": early_peak_ms,
         "late_reflection_ms": late_reflection_ms,
         "selected_direct": bool(switched_to_direct),
+        "selected_near": near_from is not None,
         "confident": bool(confident),
         "warning": warning,
         "classification": classification,
@@ -882,10 +939,16 @@ def consolidate_timing_reference(entries, reference=None, fs=None):
     def names(items):
         return _names([label for label, _ in items])
 
-    items = by_kind.get("near_equal_nearby")
+    # ambiguous_nearby; near_equal_nearby was its name in 0.4.9 builds before the selection
+    # preferred the earlier arrival of a resolved pair
+    items = by_kind.get("ambiguous_nearby", []) + by_kind.get("near_equal_nearby", [])
     if items:
-        text = (f"two nearly equal arrivals {gaps(items)} ms apart (the other one reached {pct(items)} of the "
-                f"selected one) in {names(items)}")
+        earlier = [(v["ratio"] if v["delay_ms"] < 0 else 1.0 / v["ratio"]) * 100 for _, v in items
+                   if v["ratio"] and v["delay_ms"] is not None]
+        level = f"the earlier one reached {_span(earlier, '{:.0f}', '%')} of the later one" if earlier else None
+        text = (f"two arrivals {gaps(items)} ms apart in {names(items)}"
+                + (f" ({level})" if level else "")
+                + ", close to the limit at which the earlier one is taken as the direct arrival")
         if out["consistent"]:
             note.append(f"{text}; every capture locked onto the same one, so delays between drivers are "
                         f"consistent, but the choice may differ in another measurement and move all arrival "

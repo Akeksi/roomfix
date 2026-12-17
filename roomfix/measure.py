@@ -643,7 +643,8 @@ class Measurer:
                         meas.setdefault("dual_output_timing", []).append({"position": pos + 1, **timing})
                 step += 1
             # Every capture recorded the same reference chirp: one finding per position, not per driver.
-            # (A consistent near-equal pair is informational; the quality audit lists it.)
+            # (A pair close to the selection limit that every capture decided alike is informational;
+            # the quality audit lists it.)
             refs = [(d["name"], (meas["quality"][d["key"]][-1] or {}).get("timing_ref")) for d in self.drivers]
             refs += [("Subwoofer delay sync", t.get("timing_ref")) for t in meas.get("dual_output_timing", [])
                      if t.get("position") == pos + 1]
