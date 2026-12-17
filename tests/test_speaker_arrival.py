@@ -99,6 +99,29 @@ def test_direct_preference_beyond_the_window_is_unchanged(fs):
 
 
 @pytest.mark.parametrize("fs", RATES)
+def test_the_two_rules_do_not_chain_below_the_direct_limit(fs):
+    """After a switch to a weak direct arrival (40 % of a reflection 2.5 ms later), an earlier
+    lobe 0.6 ms before it at 70 % of it (28 % of the strongest; pre-ringing of a TV's
+    linear-phase processing, say) used to become the arrival: -0.68 ms. Every arrival either
+    rule takes now reaches 35 % of the strongest one, the limit of the first rule."""
+    for gap_ms in (0.6, 1.0):
+        assert _arrival_ms(fs, [(0.0, 0.4), (2.5, 1.0), (-gap_ms, 0.28)]) == pytest.approx(0.0, abs=0.03)
+    # above that limit the earlier lobe is still taken (closer than ~1 ms, two lobes this alike
+    # interfere in the arrival band and are not resolved)
+    assert _arrival_ms(fs, [(0.0, 0.4), (2.5, 1.0), (-1.0, 0.38)]) == pytest.approx(-1.0, abs=0.05)
+
+
+@pytest.mark.parametrize("fs", RATES)
+def test_near_rule_after_a_switch_reaches_a_direct_sound_the_first_rule_skipped(fs):
+    """The first rule keeps one peak per 1.2 ms, the stronger: a direct sound at 38 % of the
+    strongest arrival, 1.1 ms before its 40 % wall reflection, is skipped by it and reached by
+    the second. At 30 % of the strongest it is below the first rule's limit and is not taken."""
+    later = [(1.1, 0.40), (3.6, 1.0)]
+    assert _arrival_ms(fs, [(0.0, 0.38)] + later) == pytest.approx(0.0, abs=0.05)
+    assert _arrival_ms(fs, [(0.0, 0.30)] + later) == pytest.approx(1.1, abs=0.05)
+
+
+@pytest.mark.parametrize("fs", RATES)
 def test_earlier_arrival_just_outside_the_window_is_reachable(fs):
     """The same slice edge as in the timing reference: an earlier peak exactly excl + 1 samples
     before the strongest one could never be selected, one sample further it could. Too weak

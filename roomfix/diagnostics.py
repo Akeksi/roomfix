@@ -59,6 +59,12 @@ REF_EARLY_WARN_RATIO = 0.70   # competing earlier arrival outside the primary re
 REF_LATE_NOTE_RATIO = 0.70    # late_reflection_ms
 REF_LATE_WARN_RATIO = 0.85    # strong competing later arrival outside the primary region
 REF_MAX_LISTED = 4
+# Arrival selection (select_arrival): a reflection can be stronger than the direct sound, but it
+# never arrives first. Every arrival the selection moves to reaches REF_DIRECT_RATIO of the
+# strongest one; inside the primary region it must also reach REF_NEAR_RATIO of the arrival it
+# replaces, as a lobe resolved from it.
+REF_DIRECT_RATIO = 0.35
+REF_NEAR_RATIO = 0.50
 
 
 def reference_autocorrelation(probe, fs):
@@ -133,6 +139,59 @@ def _reference_peaks(env, k, fs, ac, excl, span):
     return out
 
 
+def select_arrival(env, fs, resolution=None):
+    """The arrival a timing analysis locks onto in a correlation or impulse-response envelope.
+
+    1. More than REF_PRIMARY_S and at most REF_SEARCH_S before the strongest peak, the earliest
+       peak of at least REF_DIRECT_RATIO of it, separated from it by a valley below
+       REF_DISTINCT_VALLEY, is the direct arrival.
+    2. With `resolution` (lobe_resolution of one isolated arrival in this kind of envelope), an
+       earlier arrival within REF_PRIMARY_S of the one selected so far is the direct arrival when
+       it is resolved from it (as _reference_peaks tells one from that arrival's own sidelobes)
+       and reaches REF_NEAR_RATIO of it. It must also reach REF_DIRECT_RATIO of the strongest
+       peak, the limit of the first rule: otherwise the two relative limits would chain, and
+       after a switch to a weak direct arrival the second could step on to a lobe at
+       REF_NEAR_RATIO of that one (pre-ringing of a TV's processing, for example).
+
+    Neither rule acts unless the strongest peak is 18 dB above the envelope median, and every
+    arrival either rule selects stands 10 times above it.
+    Returns `k` (the selected sample), `k_max` (the strongest), `direct` (rule 1 moved the
+    selection) and `near_from` (the sample rule 2 moved it from, or None).
+    """
+    env = np.asarray(env, dtype=float)
+    k_max = int(np.argmax(env))
+    peak = float(env[k_max])
+    out = {"k": k_max, "k_max": k_max, "direct": False, "near_from": None}
+    med = float(np.median(env)) + 1e-12
+    if peak <= 0.0 or float(dsp.db(peak / med)) < REF_MIN_SNR_DB:
+        return out
+    span = int(round(REF_SEARCH_S * fs))
+    excl = max(1, int(round(REF_PRIMARY_S * fs)))
+    floor = max(REF_DIRECT_RATIO * peak, 10.0 * med)
+    k = k_max
+    lo = max(0, k_max - span)
+    if k_max > excl + lo:
+        # find_peaks never reports the first or last sample of what it is given: keep one
+        # neighbour beyond each end, or a peak exactly excl + 1 samples earlier is missed
+        a = max(0, lo - 1)
+        cands = signal.find_peaks(env[a:k_max - excl + 1], height=floor, distance=excl)[0] + a
+        for cand in cands[(cands >= lo) & (cands < k_max - excl)]:
+            cand = int(cand)
+            if float(np.min(env[cand:k_max + 1])) < REF_DISTINCT_VALLEY * min(float(env[cand]), peak):
+                k = cand
+                out["direct"] = True
+                break
+    if resolution is not None:
+        near = [c["sample"] for c in _reference_peaks(env, k, fs, resolution, excl, excl)
+                if c["delay_samples"] < 0 and c["genuine"] and float(env[c["sample"]]) >= floor
+                and float(env[c["sample"]]) >= REF_NEAR_RATIO * float(env[k])]
+        if near:
+            out["near_from"] = k
+            k = min(near)
+    out["k"] = int(k)
+    return out
+
+
 def _masked_maximum(env, k, fs, excl, span, peak_samples):
     """Where the former detector looked: the largest sample outside a zeroed +-excl window.
     Kept only to explain older warnings; it is not used for classification."""
@@ -189,29 +248,16 @@ def analyze_timing_reference(rec_head, probe, fs):
     k_max = int(np.argmax(env))
     peak_max = float(env[k_max])
     med = float(np.median(env)) + 1e-12
-    peak_snr_db = float(dsp.db(peak_max / med))
 
     span = int(round(REF_SEARCH_S * fs))
     excl = max(1, int(round(REF_PRIMARY_S * fs)))
 
-    # Search before the global maximum for a genuine earlier direct wavefront: a local maximum
-    # more than `excl` samples (outside the primary region, as the competing-arrival analysis
-    # below counts it) and at most `span` samples earlier. find_peaks never reports the first or
-    # last sample of what it is given, so the slice keeps one neighbour beyond each end of that
-    # range; without it an arrival exactly excl + 1 samples earlier could never be selected.
-    k = k_max
-    switched_to_direct = False
-    lo_pre = max(0, k_max - span)
-    if peak_snr_db >= 18.0 and k_max > excl + lo_pre:
-        a = max(0, lo_pre - 1)
-        cands = signal.find_peaks(env[a:k_max - excl + 1], height=max(0.35 * peak_max, 10.0 * med),
-                                  distance=excl)[0] + a
-        for cand in cands[(cands >= lo_pre) & (cands < k_max - excl)]:
-            cand = int(cand)
-            if float(np.min(env[cand:k_max + 1])) < 0.85 * min(float(env[cand]), peak_max):
-                k = cand
-                switched_to_direct = True
-                break
+    # A genuine earlier direct wavefront before the global maximum: a local maximum more than
+    # `excl` samples (outside the primary region, as the competing-arrival analysis below counts
+    # it) and at most `span` samples earlier
+    sel = select_arrival(env, fs)
+    k = sel["k"]
+    switched_to_direct = sel["direct"]
 
     selected_peak = float(env[k])
     snr_db = float(dsp.db(selected_peak / med))
