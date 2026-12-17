@@ -314,20 +314,23 @@ def analyze_timing_reference(rec_head, probe, fs):
         warning = f"Low timing-reference SNR ({snr_db:.1f} dB)."
         reason = warning
     elif switched_to_direct:
-        classification = "direct_selected"
         lag_ms = (k_max - k) * 1000.0 / fs
         marginal = (selected_peak < 0.45 * peak_max) or (snr_db < 25.0)
         confident = not marginal
-        if secondary_ratio >= 0.90 or marginal:
-            warning = (f"Timing reference locked onto earlier direct arrival "
-                       f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
         reason = (f"selected a distinct earlier arrival {lag_ms:.2f} ms before the strongest one "
                   f"({selected_peak / max(peak_max, 1e-30) * 100:.0f}% of it)")
-        if not warning and near_equal:
+        if near_equal:
+            # The pair next to the selected direct arrival decides where the reference is
+            classification = "near_equal_nearby"
             confident = False
             warning = near_equal_text(nearby)
             reason += (f"; a resolved arrival {abs(nearby['delay_ms']):.2f} ms away inside the primary "
                        f"region reached {nearby['ratio'] * 100:.0f}% of it")
+        else:
+            classification = "direct_selected"
+            if secondary_ratio >= 0.90 or marginal:
+                warning = (f"Timing reference locked onto earlier direct arrival "
+                           f"(reflection {lag_ms:.1f} ms later reached {secondary_ratio * 100:.0f}% of direct).")
     else:
         flags = []
         if near_equal:
@@ -371,8 +374,6 @@ def analyze_timing_reference(rec_head, probe, fs):
     listed = [c for c in genuine if c["ratio"] >= REF_REPORT_RATIO][:REF_MAX_LISTED]
     behind = {"near_equal_nearby": nearby, "competing_earlier": early_out, "competing_later": late_out,
               "nearby_reflection": nearby, "direct_selected": secondary}.get(classification)
-    if classification == "direct_selected" and warning and warning.startswith("Timing reference has two"):
-        behind = nearby
     return {
         "arrival": arrival,
         "snr_db": round(snr_db, 1),

@@ -509,6 +509,25 @@ def test_direct_selected_references_consolidate():
     assert out["consistent"] is True
 
 
+def test_near_equal_pair_next_to_a_selected_direct_arrival_is_reported():
+    """After a switch to an earlier direct arrival (60 % of a reflection 3 ms later), a nearly
+    equal arrival 0.9 ms before it decides where the reference is. It used to be dropped: the
+    switch always set its own warning first, so the capture stayed 'direct_selected' and
+    confident, and the shared finding spoke of the reflection only."""
+    fs = 48000
+    arrivals = [(0.0, 0.6), (-0.9e-3, 0.55), (3e-3, 1.0)]
+    info = _analyze(fs, arrivals, noise=1e-3, seed=0)
+    assert info["selected_direct"] is True
+    assert info["classification"] == "near_equal_nearby" and info["confident"] is False
+    assert info["competing_delay_ms"] == info["nearby_arrival_ms"] < -0.8
+    assert "two nearly equal arrivals" in info["warning"]
+    assert "selected a distinct earlier arrival" in info["reason"]
+    entries = [(n, _capture_ref(fs, arrivals, noise=1e-3, seed=i)) for i, n in enumerate(("Left", "Right"))]
+    out = diagnostics.consolidate_timing_reference(entries, "Left", fs)
+    assert out["warning"] is None
+    assert "two nearly equal arrivals 0.8" in out["note"] and "reflection" not in out["note"]
+
+
 def test_legacy_9_8_ms_reports_consolidate_and_keep_their_warning():
     out = diagnostics.consolidate_timing_reference(LEGACY_9_8, "Left", 48000)
     assert out["warning"] == (
