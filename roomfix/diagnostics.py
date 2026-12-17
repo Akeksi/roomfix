@@ -65,6 +65,12 @@ REF_MAX_LISTED = 4
 # replaces, as a lobe resolved from it.
 REF_DIRECT_RATIO = 0.35
 REF_NEAR_RATIO = 0.50
+# Within this factor (2.2 dB) of a selection limit, noise or a small change can tip the choice
+# between two captures of the same chirp: a direct arrival under 45 % of the strongest one is
+# marginal. Every capture stores the resolved arrivals down to REF_DIRECT_RATIO / margin of the
+# strongest, so that another capture's choice can be found among them.
+REF_SELECTION_MARGIN = 0.45 / 0.35
+REF_MAX_ARRIVALS = 12
 
 
 def reference_autocorrelation(probe, fs):
@@ -216,7 +222,7 @@ def _empty_reference(warning):
             "primary_sample": None, "secondary_sample": None, "secondary_delay_ms": None,
             "nearby_arrival_ms": None, "nearby_ratio": None, "competing_delay_ms": None,
             "competing_ratio": None, "exclusion_ms": None,
-            "autocorr_width_ms": None, "candidates": [], "masked_max": None}
+            "autocorr_width_ms": None, "candidates": [], "arrivals": [], "masked_max": None}
 
 
 def analyze_timing_reference(rec_head, probe, fs):
@@ -315,7 +321,7 @@ def analyze_timing_reference(rec_head, probe, fs):
         reason = warning
     elif switched_to_direct:
         lag_ms = (k_max - k) * 1000.0 / fs
-        marginal = (selected_peak < 0.45 * peak_max) or (snr_db < 25.0)
+        marginal = (selected_peak < REF_DIRECT_RATIO * REF_SELECTION_MARGIN * peak_max) or (snr_db < 25.0)
         confident = not marginal
         reason = (f"selected a distinct earlier arrival {lag_ms:.2f} ms before the strongest one "
                   f"({selected_peak / max(peak_max, 1e-30) * 100:.0f}% of it)")
@@ -372,6 +378,9 @@ def analyze_timing_reference(rec_head, probe, fs):
                   "not on a peak of its own")
 
     listed = [c for c in genuine if c["ratio"] >= REF_REPORT_RATIO][:REF_MAX_LISTED]
+    # every arrival another capture of this chirp could lock onto, for consolidate_timing_reference
+    reachable = [c for c in genuine
+                 if float(env[c["sample"]]) >= REF_DIRECT_RATIO / REF_SELECTION_MARGIN * peak_max]
     behind = {"near_equal_nearby": nearby, "competing_earlier": early_out, "competing_later": late_out,
               "nearby_reflection": nearby, "direct_selected": secondary}.get(classification)
     return {
@@ -398,6 +407,7 @@ def analyze_timing_reference(rec_head, probe, fs):
         "candidates": [{key: c[key] for key in ("sample", "delay_ms", "ratio", "prominence", "valley_ratio",
                                                  "width_ms", "inside_primary", "near_boundary")}
                        for c in listed],
+        "arrivals": [[c["delay_ms"], c["ratio"]] for c in reachable[:REF_MAX_ARRIVALS]],
         "masked_max": masked,
     }
 
@@ -776,7 +786,10 @@ def _reference_view(tr):
         tol = 0.2
     else:
         delay, ratio = tr.get("competing_delay_ms"), tr.get("competing_ratio")
-        arrivals = [(float(c["delay_ms"]), float(c["ratio"])) for c in tr.get("candidates") or []]
+        if tr.get("arrivals") is not None:
+            arrivals = [(float(d), float(r)) for d, r in tr["arrivals"]]
+        else:  # stored by a 0.4.9 build before the arrivals list: arrivals of 50 % or more
+            arrivals = [(float(c["delay_ms"]), float(c["ratio"])) for c in tr.get("candidates") or []]
         tol = 0.5 * float(tr.get("autocorr_width_ms") or 0.4)
     if kind == "direct_selected" and not tr.get("warning"):
         kind = "clean"
@@ -798,18 +811,24 @@ def _selection_shifts(rows):
     """Arrival each capture locked onto, as a shift (ms) relative to the first capture's choice.
 
     If two captures locked onto arrivals D ms apart, the first sees a distinct arrival at +D
-    that the other does not, and the other sees one at -D that the first does not.
+    that the other does not, and the other sees one at -D that the first does not. D is tried
+    only among arrivals a selection can take (REF_DIRECT_RATIO of the strongest or more); the
+    stored lists reach lower, so that a capture which passed such an arrival over (a direct
+    arrival just under the limit, say) still lists it.
     """
-    base = next((v for _, v in rows if any(r >= REF_REPORT_RATIO for _, r in v["arrivals"])), rows[0][1])
+    def selectable(view):
+        top = max([1.0] + [r for _, r in view["arrivals"]])
+        return [d for d, r in sorted(view["arrivals"], key=lambda a: -a[1]) if r >= REF_DIRECT_RATIO * top]
 
     def has(view, d):
-        return any(abs(a - d) <= view["tol"] for a, r in view["arrivals"] if r >= REF_REPORT_RATIO)
+        return any(abs(a - d) <= view["tol"] for a, _ in view["arrivals"])
 
+    base = next((v for _, v in rows if selectable(v)), rows[0][1])
     shifts = {}
     for label, v in rows:
         shift = 0.0
-        for d, r in base["arrivals"]:
-            if r >= REF_REPORT_RATIO and has(v, -d) and not has(v, d) and not has(base, -d):
+        for d in selectable(base):
+            if has(v, -d) and not has(v, d) and not has(base, -d):
                 shift = d
                 break
         shifts[label] = round(shift, 3)

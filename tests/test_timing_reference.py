@@ -478,6 +478,30 @@ def test_flip_check_needs_an_asymmetric_pair():
     assert out["consistent"] is True and out["warning"] is None and out["note"] is None
 
 
+def test_flip_past_a_weak_direct_arrival_is_a_warning():
+    """One capture switched to a direct arrival at 36 % of a reflection 3 ms later, another
+    stayed on the reflection (the direct arrival at 34 % there, under the 35 % limit): their
+    drivers' IRs are 3 ms apart. Captures used to list only arrivals of 50 % or more of the
+    selected one, so the one that stayed did not list the direct arrival it passed over, and
+    the two looked consistent."""
+    fs = 48000
+    switched = _capture_ref(fs, [(0.0, 0.36), (3e-3, 1.0)], noise=1e-3, seed=1)
+    stayed = _capture_ref(fs, [(0.0, 0.34), (3e-3, 1.0)], noise=1e-3, seed=2)
+    assert switched["selected_direct"] is True and stayed["selected_direct"] is False
+    assert all(c["ratio"] >= 0.5 for c in stayed["candidates"]) and stayed["arrivals"]
+    for first, second in ((("Left", switched), ("Right", stayed)), (("Left", stayed), ("Right", switched))):
+        out = diagnostics.consolidate_timing_reference([first, second], "Left", fs)
+        assert out["consistent"] is False
+        assert out["offset_ms"] == pytest.approx(3.0, abs=0.05)
+        early, late = (first[0], second[0]) if first[1] is switched else (second[0], first[0])
+        assert f"({early} on the earlier one, {late} on the later one)" in out["warning"]
+    # on the same side of the limit, the captures agree
+    for amps in ((0.36, 0.37), (0.33, 0.34)):
+        entries = [(name, _capture_ref(fs, [(0.0, amp), (3e-3, 1.0)], noise=1e-3, seed=i))
+                   for i, (name, amp) in enumerate(zip(("Left", "Right"), amps))]
+        assert diagnostics.consolidate_timing_reference(entries, "Left", fs)["consistent"] is True
+
+
 def test_clean_references_consolidate_to_nothing():
     fs = 48000
     entries = [(name, _capture_ref(fs, [(0.0, 1.0)], noise=1e-3, seed=i)) for i, name in enumerate("ABC")]
@@ -621,7 +645,8 @@ def test_simulated_measurement_reports_shared_reference_once(monkeypatch, flip):
         info.update(classification="near_equal_nearby", confident=False, ambiguous=True,
                     warning="Timing reference has two nearly equal arrivals 1.12 ms apart.",
                     nearby_arrival_ms=d, nearby_ratio=0.95, competing_delay_ms=d, competing_ratio=0.95,
-                    autocorr_width_ms=0.34, candidates=[{"sample": 0, "delay_ms": d, "ratio": 0.95}])
+                    autocorr_width_ms=0.34, candidates=[{"sample": 0, "delay_ms": d, "ratio": 0.95}],
+                    arrivals=[[d, 0.95]])
         return info
 
     monkeypatch.setattr(diagnostics, "analyze_timing_reference", fake)
