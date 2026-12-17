@@ -1,10 +1,10 @@
 roomfix as a Windows program: install it, start it from the Start menu.
 
-**Download `roomfix-setup-0.4.8.exe`** and run it. It installs roomfix for your Windows user
+**Download `roomfix-setup-0.4.9.exe`** and run it. It installs roomfix for your Windows user
 (no administrator rights needed) with a Start menu entry. roomfix opens its page in your
 browser. Windows may warn that the installer is from an unknown publisher (it is not code
 signed): choose "More info", then "Run anyway". Without installing:
-`roomfix-0.4.8-portable.zip`, unpack it and run `roomfix.exe`.
+`roomfix-0.4.9-portable.zip`, unpack it and run `roomfix.exe`.
 
 **Updating from 0.3.x or an earlier 0.4.x build** — run the new installer. It stops roomfix, replaces it and starts the
 correction again; your measurements, archived verifications and saved corrections stay as they are.
@@ -13,7 +13,18 @@ Check **Setup → Playback engine** after updating. Both Native Rust and Camilla
 You also need [VB-CABLE](https://vb-audio.com/Cable/) (for the CamillaDSP engine) and a
 measurement microphone. See the README for the setup.
 
-## New in 0.4.8
+## New in 0.4.9
+
+- **Natural Treble** limits the influence of broad peaks and dips. Bass-only curves with a constant offset from 300 Hz upward can keep Natural Treble active. Custom treble points take priority, so review any saved points before applying a new correction.
+- **High sample rates** skip the treble noise estimate when the impulse response is shorter than half a second. This avoids treating lingering room sound as noise at 88.2 and 96 kHz.
+- **Parametric EQ** reduces redundant filters and opposing boosts and cuts. The requested filter count is a maximum.
+- **Timing** improves direct speaker arrival detection near strong reflections and reduces duplicate and spurious timing-reference warnings.
+- **Native playback** logs suspected clock discontinuities and protects learned clock rates during unstable periods.
+- **Verification** reports frequency response errors, estimated subwoofer timing and level, fit confidence and audio stream events. Timing estimates do not change playback automatically.
+
+After updating, review your target and the new correction preview. Run a fresh verification after applying a changed design.
+
+## Previously in 0.4.8
 
 - **Direct in-engine sweep injection for Native Rust mode:** Calibration and verification sweeps are now injected directly into the running Rust capture fan-out (`dsp_engine_inject_v1`) while `wasapi_capture_v1` records the microphone only — bypassing `VB-CABLE Input → Output` completely while keeping VB-CABLE's clock cadence and the dual-DAC Kalman PLL undisturbed. Eliminates `~10 ms` VB-CABLE mid-sweep playback stalls and silences Windows system notifications during sweeps.
 - **Automatic subwoofer auto-standby wake-up:** Plays a gentle, smoothly faded `1.2 s` `50 Hz` wake-up burst (strictly within safety and volume ceilings) plus `0.5 s` silence before the subwoofer level search and before verification Sweep 0, so auto-standby subwoofers wake up before the sweep rather than halfway through Left.
