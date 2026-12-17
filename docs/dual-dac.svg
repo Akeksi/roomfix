@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="470" viewBox="0 0 1120 470" role="img" aria-labelledby="title desc">
+<title id="title">One PC, two audio outputs</title>
+<desc id="desc">PC audio enters RoomFix through VB-CABLE. The HDMI path feeds the TV speakers. A separate USB DAC feeds the powered subwoofer. A microphone measures their combined sound at the seat.</desc>
+<defs>
+ <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#142941"/><stop offset="1" stop-color="#0b1423"/></linearGradient>
+ <linearGradient id="glass" x2="1" y2="1"><stop stop-color="#286693"/><stop offset="1" stop-color="#163552"/></linearGradient>
+ <radialGradient id="cone"><stop stop-color="#091320"/><stop offset=".76" stop-color="#344357"/><stop offset="1" stop-color="#111e30"/></radialGradient>
+ <style>text{font-family:'Segoe UI',Arial,sans-serif;fill:#f4f8ff;font-size:23px}.h{font-size:32px;font-weight:700}.k{font-size:18px;font-weight:700;letter-spacing:2px}.s{font-size:20px;fill:#bacae0}.c{fill:#63ddff}.a{fill:#ffb477}.g{fill:#74e5b7}.b{font-weight:700}</style>
+</defs>
+<rect width="1120" height="470" rx="22" fill="url(#sky)"/>
+
+<text x="44" y="49" class="k g" text-anchor="start">NATIVE RUST   /   PC PLAYBACK</text>
+<text x="44" y="94" class="h" text-anchor="start">One mix. Two independent outputs.</text>
+<path d="M44 120H1076" stroke="#30455b"/>
+<!-- Audio paths -->
+<g fill="none" stroke-width="4">
+ <path d="M236 267H276" stroke="#74e5b7"/>
+ <path d="M472 267H504Q524 267 524 247V211Q524 191 544 191H708" stroke="#63ddff"/>
+ <path d="M504 267Q524 267 524 287V343Q524 363 544 363H591M687 363H758" stroke="#ffb477"/>
+</g>
+<path d="M267 258l13 9-13 9" fill="#74e5b7"/><path d="M689 182l13 9-13 9" fill="#63ddff"/><path d="M739 354l13 9-13 9" fill="#ffb477"/>
+<!-- Laptop and waveform -->
+<rect x="60" y="208" width="162" height="106" rx="8" fill="#0b1626" stroke="#aec4d9" stroke-width="3"/>
+<path d="M45 323H237L226 332H56Z" fill="#aec4d9"/>
+<g stroke="#74e5b7" stroke-width="4" stroke-linecap="round"><path d="M83 257v8"/>
+<path d="M87 257v8"/>
+<path d="M91 255v12"/>
+<path d="M95 244v34"/>
+<path d="M99 255v12"/>
+<path d="M103 245v32"/>
+<path d="M107 234v54"/>
+<path d="M111 256v10"/>
+<path d="M115 246v30"/>
+<path d="M119 249v24"/>
+<path d="M123 257v8"/>
+<path d="M127 256v10"/>
+<path d="M131 257v8"/>
+<path d="M135 257v8"/>
+<path d="M139 249v24"/>
+<path d="M143 249v24"/>
+<path d="M147 255v12"/>
+<path d="M151 233v56"/>
+<path d="M155 249v24"/>
+<path d="M159 253v16"/>
+<path d="M163 242v38"/>
+<path d="M167 255v12"/>
+<path d="M171 256v10"/>
+<path d="M175 257v8"/>
+<path d="M179 257v8"/>
+<path d="M183 254v14"/>
+<path d="M187 247v28"/>
+<path d="M191 257v8"/>
+<path d="M195 242v38"/>
+<path d="M199 237v48"/></g>
+<text x="141" y="370" class="b" text-anchor="middle">Windows audio</text><text x="141" y="399" class="s" text-anchor="middle">via VB-CABLE</text>
+<rect x="280" y="205" width="192" height="124" rx="15" fill="#143b41" stroke="#74e5b7" stroke-width="2"/>
+<path d="M352 229v38" stroke="#74e5b7" stroke-width="3"/><circle cx="352" cy="253" r="6" fill="#74e5b7"/>
+<path d="M376 229v38" stroke="#74e5b7" stroke-width="3"/><circle cx="376" cy="238" r="6" fill="#74e5b7"/>
+<path d="M400 229v38" stroke="#74e5b7" stroke-width="3"/><circle cx="400" cy="246" r="6" fill="#74e5b7"/>
+<text x="376" y="304" class="b" text-anchor="middle">RoomFix</text>
+<text x="376" y="370" class="s" text-anchor="middle">EQ + crossover</text><text x="376" y="399" class="s" text-anchor="middle">Delay + level</text>
+<text x="607" y="172" class="k c" text-anchor="middle">HDMI</text>
+<rect x="704" y="146" width="208" height="119" rx="5" fill="#09121d" stroke="#63ddff" stroke-width="2"/>
+<path fill="url(#glass)" d="M711 153h194v98H711z"/>
+<path d="M711 226l46-39 38 22 33-38 77 59v21H711Z" fill="#4496bc"/>
+<path d="M711 238l67-26 46 15 42-16 39 15v25H711Z" fill="#1e4669"/>
+<circle cx="869" cy="177" r="11" fill="#b9f4ff"/>
+<path d="M726 264l-10 10m175-10 10 10" stroke="#63ddff" stroke-width="4"/>
+<text x="808" y="302" class="c b" text-anchor="middle">TV speakers</text>
+<rect x="592" y="345" width="95" height="36" rx="7" fill="#25364b" stroke="#ffb477" stroke-width="2"/>
+<circle cx="665" cy="363" r="10" fill="#101c2c" stroke="#ffb477"/><circle cx="606" cy="363" r="3" fill="#74e5b7"/>
+<text x="639" y="416" class="a b" text-anchor="middle">USB DAC</text>
+<rect x="757" y="319" width="104" height="94" rx="6" fill="#273447" stroke="#ffb477" stroke-width="2"/>
+<circle cx="809" cy="366" r="39" fill="url(#cone)" stroke="#0a1120" stroke-width="5"/><circle cx="809" cy="366" r="16" fill="#152233" stroke="#ffb477"/>
+<text x="809" y="446" class="a b" text-anchor="middle">Subwoofer</text>
+<!-- Sound converges at the measurement microphone -->
+<path d="M927 209q18 24 0 48" fill="none" stroke="#63ddff" stroke-width="3" opacity="1"/>
+<path d="M883 341q23 27 0 54" stroke="#ffb477" stroke-width="3" fill="none" opacity="1"/>
+<path d="M944 209q23 32 0 64" fill="none" stroke="#63ddff" stroke-width="3" opacity="0.78"/>
+<path d="M909 332q29 35 0 70" stroke="#ffb477" stroke-width="3" fill="none" opacity="0.78"/>
+<path d="M961 209q28 40 0 80" fill="none" stroke="#63ddff" stroke-width="3" opacity="0.56"/>
+<path d="M935 323q35 43 0 86" stroke="#ffb477" stroke-width="3" fill="none" opacity="0.56"/>
+<path d="M1023 303v54m-28 18 28-18 28 18" stroke="#cadbed" stroke-width="5" fill="none" stroke-linecap="round"/>
+<rect x="1015" y="237" width="16" height="78" rx="7" fill="#bdcfe2"/><path d="M1015 253h16" stroke="#18283b" stroke-width="4"/>
+<text x="1023" y="188" class="b" text-anchor="middle">Test mic</text><text x="1023" y="215" class="s" text-anchor="middle">at seat</text>
+
+</svg>

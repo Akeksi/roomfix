@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="344" viewBox="0 0 1120 344" role="img" aria-labelledby="title desc">
+<title id="title">Two ways to read a microphone check</title>
+<desc id="desc">Archived 40–200 Hz level-matched RMS errors. The left and right channels differ from prediction by 0.35 and 0.47 dB, and from target by 2.18 and 1.87 dB.</desc>
+<defs>
+ <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#142941"/><stop offset="1" stop-color="#0b1423"/></linearGradient>
+ <linearGradient id="glass" x2="1" y2="1"><stop stop-color="#286693"/><stop offset="1" stop-color="#163552"/></linearGradient>
+ <radialGradient id="cone"><stop stop-color="#091320"/><stop offset=".76" stop-color="#344357"/><stop offset="1" stop-color="#111e30"/></radialGradient>
+ <style>text{font-family:'Segoe UI',Arial,sans-serif;fill:#f4f8ff;font-size:23px}.h{font-size:32px;font-weight:700}.k{font-size:18px;font-weight:700;letter-spacing:2px}.s{font-size:20px;fill:#bacae0}.c{fill:#63ddff}.a{fill:#ffb477}.g{fill:#74e5b7}.b{font-weight:700}</style>
+</defs>
+<rect width="1120" height="344" rx="22" fill="url(#sky)"/>
+
+<text x="44" y="48" class="k g" text-anchor="start">VERIFICATION   /   40–200 Hz</text>
+<text x="44" y="90" class="h" text-anchor="start">Same recording, two questions</text>
+<text x="44" y="153" class="b" text-anchor="start">Did playback match the prediction?</text><text x="44" y="185" class="s" text-anchor="start">Microphone vs. predicted response</text>
+<text x="44" y="247" class="b" text-anchor="start">How close was it to the goal?</text><text x="44" y="279" class="s" text-anchor="start">Microphone vs. target curve</text>
+<text x="531" y="143" class="s" text-anchor="start">L</text><rect x="565" y="126" width="390" height="20" rx="4" fill="#263951"/><rect x="565" y="126" width="54.599999999999994" height="20" rx="4" fill="#74e5b7"/><text x="1070" y="143" class="b" text-anchor="end">0.35 dB</text><text x="531" y="177" class="s" text-anchor="start">R</text><rect x="565" y="160" width="390" height="20" rx="4" fill="#263951"/><rect x="565" y="160" width="73.32" height="20" rx="4" fill="#74e5b7"/><text x="1070" y="177" class="b" text-anchor="end">0.47 dB</text><text x="531" y="237" class="s" text-anchor="start">L</text><rect x="565" y="220" width="390" height="20" rx="4" fill="#263951"/><rect x="565" y="220" width="340.08000000000004" height="20" rx="4" fill="#63ddff"/><text x="1070" y="237" class="b" text-anchor="end">2.18 dB</text><text x="531" y="271" class="s" text-anchor="start">R</text><rect x="565" y="254" width="390" height="20" rx="4" fill="#263951"/><rect x="565" y="254" width="291.72" height="20" rx="4" fill="#63ddff"/><text x="1070" y="271" class="b" text-anchor="end">1.87 dB</text>
+<text x="44" y="322" class="s" text-anchor="start">Archived example   •   Level-matched RMS error   •   Shorter bars mean a closer match</text>
+
+</svg>

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roomfix"
-description = "Fully automatic speaker and room correction: measure, compute, apply."
+description = "Automatic speaker and room correction for Windows with dual-DAC clock tracking, microphone-based alignment, subwoofer integration, parametric EQ and active crossovers."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

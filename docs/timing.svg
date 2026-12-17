@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="388" viewBox="0 0 1120 388" role="img" aria-labelledby="title desc">
+<title id="title">Delay and drift are different</title>
+<desc id="desc">A microphone measures the difference in arrival time. During playback each output is resampled against the shared input clock. Timelines exaggerate the spacing for clarity.</desc>
+<defs>
+ <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#142941"/><stop offset="1" stop-color="#0b1423"/></linearGradient>
+ <linearGradient id="glass" x2="1" y2="1"><stop stop-color="#286693"/><stop offset="1" stop-color="#163552"/></linearGradient>
+ <radialGradient id="cone"><stop stop-color="#091320"/><stop offset=".76" stop-color="#344357"/><stop offset="1" stop-color="#111e30"/></radialGradient>
+ <style>text{font-family:'Segoe UI',Arial,sans-serif;fill:#f4f8ff;font-size:23px}.h{font-size:32px;font-weight:700}.k{font-size:18px;font-weight:700;letter-spacing:2px}.s{font-size:20px;fill:#bacae0}.c{fill:#63ddff}.a{fill:#ffb477}.g{fill:#74e5b7}.b{font-weight:700}</style>
+</defs>
+<rect width="1120" height="388" rx="22" fill="url(#sky)"/>
+
+<path d="M560 38V350" stroke="#37506a"/>
+<text x="44" y="53" class="k g" text-anchor="start">01   /   AT CALIBRATION</text>
+<text x="44" y="100" class="h" text-anchor="start">Align the arrivals</text>
+<text x="44" y="138" class="s" text-anchor="start">The faster path needs a little extra delay.</text>
+<text x="44" y="205" class="c b" text-anchor="start">TV</text><text x="44" y="268" class="a b" text-anchor="start">Sub</text>
+<path d="M114 198h386m-386 63h386" stroke="#45607c" stroke-width="2"/><text x="600" y="53" class="k g" text-anchor="start">02   /   DURING PLAYBACK</text>
+<text x="600" y="100" class="h" text-anchor="start">Track the clock rates</text>
+<text x="600" y="138" class="s" text-anchor="start">Each DAC consumes samples at its own rate.</text>
+<text x="600" y="205" class="c b" text-anchor="start">TV</text><text x="600" y="268" class="a b" text-anchor="start">Sub</text>
+<path d="M670 198h386m-386 63h386" stroke="#45607c" stroke-width="2"/>
+<path d="M442 161V294" stroke="#bacae0" stroke-dasharray="4 5" stroke-width="2"/>
+<path d="M114 198h291l10-6 7 11 8-20 8 34 8-46 9 42 8-19 10 4h27" fill="none" stroke="#63ddff" stroke-width="4" stroke-linejoin="round"/>
+<path d="M114 261h118l10-6 7 11 8-20 8 34 8-46 9 42 8-19 10 4" fill="none" stroke="#ffb477" stroke-width="3" opacity=".48"/>
+<path d="M114 261h291l10-6 7 11 8-20 8 34 8-46 9 42 8-19 10 4h27" fill="none" stroke="#ffb477" stroke-width="4" stroke-linejoin="round"/>
+<path d="M290 233H404m-10-7 10 7-10 7" fill="none" stroke="#ffb477" stroke-width="2"/>
+<path d="M678 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M724 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M770 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M816 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M862 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M908 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M954 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M1000 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M1046 180v36" stroke="#63ddff" stroke-linecap="round" stroke-width="6"/>
+<path d="M678 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M719 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M760 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M801 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M842 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M883 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M924 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M965 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M1006 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<path d="M1047 243v36" stroke="#ffb477" stroke-linecap="round" stroke-width="6"/>
+<text x="44" y="328" class="s" text-anchor="start">RoomFix uses the microphone to choose</text><text x="44" y="355" class="s" text-anchor="start">the delay at the listening position.</text>
+<text x="600" y="328" class="s" text-anchor="start">Native Rust adjusts each stream’s sample</text><text x="600" y="355" class="s" text-anchor="start">rate as it plays. Tick spacing is exaggerated.</text>
+
+</svg>
