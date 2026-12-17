@@ -339,7 +339,7 @@ def test_bass_only_custom_points_ending_nonzero_keep_natural_treble_active():
     np.testing.assert_allclose(eq_pos, eq_zero, atol=0.1)
 
     # Curves with a real step or slope above 300 Hz still bypass Natural Treble
-    for pts in ([[20, 0], [500, 0], [600, +2]], [[400, 0], [800, +2]]):
+    for pts in ([[20, 0], [500, 0], [600, +2]], [[400, 0], [800, +2]], [[100, 0], [301, 2]]):
         st = design.target_state(_cfg(natural_hf=True, points=pts)["target"])
         assert st["custom_hf_active"] is True
         assert st["natural_hf_bypassed"] is True

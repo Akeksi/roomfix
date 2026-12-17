@@ -160,13 +160,15 @@ def target_state(t, grid=GRID):
     pts = _valid_custom_points(t)
     distinct = len({round(fq, 9) for fq, _ in pts})
     has_custom = distinct >= 2
-    custom_db = custom_points_curve(grid, t) if has_custom else np.zeros(len(grid), dtype=float)
-    hf_mask = grid > NATURAL_HF_BLEND_HZ[0]
-    anc_hf_mask = grid >= NATURAL_HF_ANCHOR_HZ[0]
+    # Include the exact bounds and knots, as in analyzeTarget. The first
+    # design bin above 300 Hz is already past a curve ending at 301 Hz.
+    anchor, blend = NATURAL_HF_ANCHOR_HZ[0], NATURAL_HF_BLEND_HZ[0]
+    probes = np.array([anchor, blend, 20000.0, *(fq for fq, _ in pts if anchor < fq < 20000)])
+    custom_db = custom_points_curve(probes, t)
     has_custom_hf = (
         has_custom
-        and bool(np.any(np.abs(custom_db[hf_mask]) > 1e-6))
-        and bool(np.any(anc_hf_mask) and float(np.ptp(custom_db[anc_hf_mask])) > 1e-6)
+        and bool(np.any(np.abs(custom_db[probes >= blend]) > 1e-6))
+        and float(np.ptp(custom_db)) > 1e-6
     )
     nat_req = bool(t.get("natural_hf"))
     nat_active = nat_req and not has_custom_hf
